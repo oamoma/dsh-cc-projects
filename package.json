@@ -1,7 +1,7 @@
 {
   "name": "dsh-projects",
   "version": "0.1.0",
-  "description": "Claude Code style projects for DeepSeek Harness (dsh): a coordinator, threads with states, shared memory and shared files, with a Projects panel in the Web UI",
+  "description": "Claude Code style projects for DeepSeek Harness (dsh): a coordinator, threads with states, shared memory and shared files, with a Projects panel in the Web UI and in dsh Desktop",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",

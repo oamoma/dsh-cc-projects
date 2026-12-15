@@ -8,7 +8,9 @@
 
 ## 安装
 
-需要 dsh 0.3.x（Node 24）。
+需要 dsh 0.3.x。Web 版和桌面版都能用，装法不同。
+
+### Web 版（`dsh web`，Node 24）
 
 ```sh
 dsh plugin --profile web add "github:oamoma/dsh-cc-projects"
@@ -18,6 +20,26 @@ dsh web
 仓库里已经带着构建好的 `lib/`，安装时不需要再构建。也可以先克隆，再在仓库目录里执行 `dsh plugin --profile web add .`。
 
 打开 Web 界面后，左侧栏会多出**项目**一项。
+
+### 桌面版（DeepSeek Harness Desktop）
+
+在应用里装最省事：
+
+1. 点左侧栏的“插件”，再点右上角“添加插件”。
+2. 填 `github:oamoma/dsh-cc-projects`（或者本机克隆下来的仓库目录），点“安装”。
+3. 装好后点“立即启用”，左侧栏会多出**项目**一项。
+
+也可以用命令行装。桌面版的插件在它自己的 `desktop` profile 里，只有桌面版自带的 `dsh` 命令能管理（应用菜单“管理 dsh 命令…”里安装），用 npm 装的 `dsh` 会拒绝。先打开一次桌面版再完全退出，然后：
+
+```sh
+dsh plugin --profile desktop add "github:oamoma/dsh-cc-projects"
+```
+
+重新打开桌面版即可。用仓库地址安装需要本机的 git 能访问这个仓库。
+
+![桌面版里的项目页面](docs/images/desktop.png)
+
+桌面版里的用法和下面写的完全一样。
 
 ## 使用
 
@@ -146,6 +168,8 @@ npm run e2e       # 端到端：用真实浏览器操作一个正在运行的 ds
 
 端到端测试需要先启动 `dsh web --no-open`，把它打印的带 token 的地址放进 `DSH_URL`，并且本机装有 Playwright 和 Chromium。`npm run e2e -- ui en` 只跑不需要模型的部分（上传下载、记忆、设置、删除项目、英文界面）；加上 `threads` 会用真实模型开线程，会消耗 token。测试只创建名字以 “E2E” 开头的项目，跑完会删掉。
 
+同一套测试也能对着桌面版跑：启动带渲染进程调试端口的桌面版（开发构建默认是 9222），把 `DSH_URL` 换成 `DSH_CDP='http://127.0.0.1:9222'`。桌面版只有一个窗口、一种语言，所以应用是中文时跑 `ui threads`，是英文时跑 `en`。
+
 Client bundle 只能把 dsh Web 外壳提供的模块留作外部依赖，清单在 `scripts/platform.mjs`，来源是 deepseek-harness 的 `packages/client/web/src/platform.ts`。dsh 仍是开发者预览版，插件接口变动时以它的源码为准。
 
 ## 已知限制
@@ -158,4 +182,4 @@ Client bundle 只能把 dsh Web 外壳提供的模块留作外部依赖，清单
 - 线程隔离需要工作目录是一个至少有一次提交的 git 仓库根目录。关掉隔离或不满足条件时，线程共用一个工作目录，同时改同一个文件会互相覆盖。
 - 线程隔离只在本地合并分支，不会推送到远端，也不会创建 PR。
 - 提醒到期后线程回到“需要你处理”，不会另外弹通知。
-- 只支持 Web 组合（`dsh web`），`headless` 等没有会话控制器的 profile 用不了。
+- 需要带界面的组合：`dsh web` 或桌面版。`headless` 等没有会话控制器的 profile 用不了。
