@@ -1,0 +1,5 @@
+# Layer applied when a profile lists the dsh-projects bundle.
+- insert:
+    - id: dsh-projects
+      name: dsh-projects
+      config: {}

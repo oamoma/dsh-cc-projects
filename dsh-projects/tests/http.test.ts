@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { API_PREFIX, handle, type ApiRuntime } from '../src/http.ts'
+import { ProjectStore } from '../src/store.ts'
+
+function setup() {
+  const store = new ProjectStore(mkdtempSync(join(tmpdir(), 'dsh-projects-http-')))
+  const sent: string[] = []
+  let sessions = 0
+  const running = new Set<string>()
+  const runtime: ApiRuntime = {
+    activity: async sessionId => ({ running: running.has(sessionId), waiting: null }),
+    ensureCoordinator: async (projectId) => {
+      const existing = store.get(projectId).coordinatorSessionId
+      if (existing !== undefined) return existing
+      store.setCoordinator(projectId, 'session-coordinator')
+      return 'session-coordinator'
+    },
+    startThread: async (projectId, input) => {
+      sessions += 1
+      const thread = store.addThread(projectId, { sessionId: `session-${sessions}`, ...input, startedBy: 'user' })
+      running.add(thread.sessionId)
+      return thread
+    },
+    messageThread: async (_projectId, threadId, text) => { sent.push(`${threadId}:${text}`); return 'm1' },
+    messageCoordinator: async (projectId, text) => {
+      sent.push(`coordinator:${text}`)
+      return { messageId: 'm2', sessionId: await runtime.ensureCoordinator(projectId) }
+    },
+  }
+  const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = { 'x-dsh-projects': '1' }) => {
+    const response = await handle(new Request(`http://localhost${API_PREFIX}${path}`, {
+      method, headers, body: (body === undefined ? undefined : body instanceof Uint8Array ? body : JSON.stringify(body)) as BodyInit | undefined,
+    }), store, runtime)
+    const type = response.headers.get('content-type') ?? ''
+    return { status: response.status, headers: response.headers, body: type.includes('json') ? await response.json() as any : new Uint8Array(await response.arrayBuffer()) }
+  }
+  return { store, call, sent, running }
+}
+
+test('projects, threads and the coordinator through the API', async () => {
+  const { call, sent, running } = setup()
+  assert.equal((await call('POST', '/projects', { name: 'Demo', instructions: 'Be brief.' })).status, 201)
+  assert.equal((await call('POST', '/projects', {})).status, 400)
+  assert.equal((await call('POST', '/projects/demo/threads', { title: 'Fix export', brief: 'Make it work.' })).status, 201)
+  assert.equal((await call('POST', '/projects/demo/coordinator', { message: 'hello' })).body.sessionId, 'session-coordinator')
+  await call('POST', '/projects/demo/threads/t1', { message: 'also add a test', resolved: true })
+  assert.deepEqual(sent, ['coordinator:hello', 't1:also add a test'])
+
+  const state = (await call('GET', '/state')).body
+  const thread = state.projects[0].threads[0]
+  assert.deepEqual([thread.state, thread.running, thread.resolved], ['working', true, true])
+  assert.equal((await call('GET', `/state?revision=${encodeURIComponent(state.revision)}`)).body.unchanged, true)
+  running.clear()
+  assert.notEqual((await call('GET', `/state?revision=${encodeURIComponent(state.revision)}`)).body.unchanged, true)
+
+  assert.equal((await call('POST', '/projects/demo', { name: 'Demo 2' })).body.project.name, 'Demo 2')
+  assert.equal((await call('GET', '/projects/nope/memory')).status, 404)
+  assert.equal((await call('DELETE', '/projects/demo')).status, 200)
+  assert.equal((await call('GET', '/state')).body.projects.length, 0)
+})
+
+test('a quiet thread that never reported is shown as stopped', async () => {
+  const { store, call, running } = setup()
+  await call('POST', '/projects', { name: 'Demo' })
+  await call('POST', '/projects/demo/threads', { title: 't', brief: 'b' })
+  running.clear()
+  const project = store.get('demo')
+  // Age the record past the grace period without waiting for it.
+  Object.assign(project.threads[0]!, { updatedAt: Date.now() - 60_000 })
+  assert.equal((await call('GET', '/state')).body.projects[0].threads[0].state, 'stopped')
+})
+
+test('mutations need the intent header', async () => {
+  const { call } = setup()
+  const refused = await call('POST', '/projects', { name: 'Demo' }, {})
+  assert.equal(refused.status, 403)
+  assert.equal((await call('GET', '/state', undefined, {})).status, 200)
+})
+
+test('memory and files round-trip, and files are served as downloads', async () => {
+  const { call } = setup()
+  await call('POST', '/projects', { name: 'Demo' })
+  assert.equal((await call('PUT', '/projects/demo/memory/doc?path=notes.md', { content: '# Notes' })).status, 200)
+  assert.equal((await call('GET', '/projects/demo/memory/doc?path=notes.md')).body.content, '# Notes')
+  assert.equal((await call('PUT', '/projects/demo/memory/doc?path=..%2Fx.md', { content: 'x' })).status, 400)
+  assert.equal((await call('DELETE', '/projects/demo/memory/doc?path=notes.md')).status, 200)
+
+  const page = new TextEncoder().encode('<script>alert(1)</script>')
+  assert.equal((await call('PUT', '/projects/demo/files/raw?path=docs%2Fpage.html', page)).status, 200)
+  assert.deepEqual((await call('GET', '/projects/demo/files')).body.files.map((file: { path: string }) => file.path), ['docs/page.html'])
+  const download = await call('GET', '/projects/demo/files/raw?path=docs%2Fpage.html')
+  assert.equal(download.headers.get('content-type'), 'application/octet-stream')
+  assert.match(download.headers.get('content-disposition') ?? '', /^attachment/)
+  assert.deepEqual(download.body, page)
+  assert.equal((await call('GET', '/projects/demo/files/raw?path=..%2Fproject.json')).status, 400)
+  assert.equal((await call('DELETE', '/projects/demo/files/raw?path=docs%2Fpage.html')).status, 200)
+})

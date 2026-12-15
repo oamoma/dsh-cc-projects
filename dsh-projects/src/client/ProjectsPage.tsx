@@ -1,0 +1,520 @@
+/** The Projects panel: project list, and for one project its threads, memory, files and instructions. */
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ApiError, type Api, type FileEntry, type ProjectView, type ThreadState, type ThreadView, type Waiting } from './api.ts'
+import type { LocaleKey } from './locales.ts'
+
+export interface ProjectsPageProps {
+  readonly t: (key: LocaleKey) => string
+  readonly api: Api
+  /** Show a dsh Session in the conversation area. */
+  readonly openSession: (sessionId: string) => void
+}
+
+type T = ProjectsPageProps['t']
+type Tab = 'threads' | 'memory' | 'files' | 'settings'
+type Run = (work: () => Promise<void>) => Promise<boolean>
+
+const POLL_MS = 2000
+
+function useProjects(api: Api, onError: (message: string) => void) {
+  const [projects, setProjects] = useState<readonly ProjectView[] | undefined>(undefined)
+  const [stamp, setStamp] = useState('')
+  const revision = useRef<string | undefined>(undefined)
+  const refresh = useCallback(async () => {
+    try {
+      const next = await api.state(revision.current)
+      if (next.projects !== undefined) {
+        revision.current = next.revision
+        setProjects(next.projects)
+        setStamp(next.revision)
+      }
+    } catch (error: unknown) {
+      onError(error instanceof Error ? error.message : String(error))
+    }
+  }, [api, onError])
+  useEffect(() => {
+    void refresh()
+    const timer = setInterval(() => { if (!document.hidden) void refresh() }, POLL_MS)
+    return () => { clearInterval(timer) }
+  }, [refresh])
+  return { projects, refresh, stamp }
+}
+
+function relativeTime(at: number, t: T): string {
+  const seconds = Math.round((at - Date.now()) / 1000)
+  if (Math.abs(seconds) < 45) return t('time.now')
+  const format = new Intl.RelativeTimeFormat(document.documentElement.lang || navigator.language, { numeric: 'auto' })
+  const minutes = Math.round(seconds / 60)
+  if (Math.abs(minutes) < 60) return format.format(minutes, 'minute')
+  const hours = Math.round(minutes / 60)
+  if (Math.abs(hours) < 24) return format.format(hours, 'hour')
+  return format.format(Math.round(hours / 24), 'day')
+}
+
+function formatBytes(size: number): string {
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${(size / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** A thread needs the person when it says so, when it stopped silently, or when its session waits on an approval or answer. */
+const needsAttention = (thread: ThreadView): boolean =>
+  thread.waiting !== null || thread.state === 'blocked' || thread.state === 'review_ready' || thread.state === 'failed' || thread.state === 'stopped'
+
+function StateBadge({ state, running, waiting, t }: { state: ThreadState; running: boolean; waiting: Waiting; t: T }) {
+  if (waiting !== null) return <span className="dshp-badge dshp-badge-blocked">{t(`waiting.${waiting}`)}</span>
+  return (
+    <span className={`dshp-badge dshp-badge-${state}`}>
+      {running ? <span className="dshp-pulse" aria-hidden="true" /> : null}
+      {t(`state.${state}`)}
+    </span>
+  )
+}
+
+const chatTitle = (project: ProjectView, t: T): string => `${project.name} · ${t('chat.name')}`
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="dshp-field">
+      <span className="dshp-field-label">{label}</span>
+      {children}
+    </label>
+  )
+}
+
+function NewProjectForm({ t, api, run, onDone }: { t: T; api: Api; run: Run; onDone: (id?: string) => void }) {
+  const [name, setName] = useState('')
+  const [cwd, setCwd] = useState('')
+  const [instructions, setInstructions] = useState('')
+  const submit = (): void => {
+    void run(async () => {
+      const created = await api.createProject({ name, cwd: cwd.trim() === '' ? undefined : cwd, instructions })
+      onDone(created.project.id)
+    })
+  }
+  return (
+    <form className="dshp-card dshp-form" onSubmit={(event) => { event.preventDefault(); submit() }}>
+      <Field label={t('form.name')}>
+        <input className="dshp-input" autoFocus value={name} placeholder={t('form.name.placeholder')} onChange={(event) => { setName(event.target.value) }} />
+      </Field>
+      <Field label={t('form.cwd')}>
+        <input className="dshp-input dshp-mono" value={cwd} placeholder={t('form.cwd.placeholder')} onChange={(event) => { setCwd(event.target.value) }} />
+      </Field>
+      <Field label={t('form.instructions')}>
+        <textarea className="dshp-input" rows={4} value={instructions} placeholder={t('form.instructions.placeholder')} onChange={(event) => { setInstructions(event.target.value) }} />
+      </Field>
+      <div className="dshp-row dshp-row-end">
+        <button type="button" className="dshp-button" onClick={() => { onDone() }}>{t('form.cancel')}</button>
+        <button type="submit" className="dshp-button dshp-button-primary" disabled={name.trim() === ''}>{t('form.create')}</button>
+      </div>
+    </form>
+  )
+}
+
+function ThreadCard({ project, thread, t, api, run, openSession }: {
+  project: ProjectView; thread: ThreadView; t: T; api: Api; run: Run; openSession: (id: string) => void
+}) {
+  const [replying, setReplying] = useState(false)
+  const [reply, setReply] = useState('')
+  const completed = thread.checklist.filter(item => item.status === 'completed').length
+  const send = (): void => {
+    void run(async () => {
+      await api.updateThread(project.id, thread.id, { message: reply })
+      setReply('')
+      setReplying(false)
+    })
+  }
+  return (
+    <article className="dshp-card dshp-thread">
+      <header className="dshp-thread-head">
+        <StateBadge state={thread.state} running={thread.running} waiting={thread.waiting} t={t} />
+        <h4 className="dshp-thread-title">{thread.title}</h4>
+        <span className="dshp-meta">{thread.id} · {t(thread.startedBy === 'coordinator' ? 'thread.by.coordinator' : 'thread.by.user')} · {relativeTime(thread.updatedAt, t)}</span>
+      </header>
+      <p className={thread.summary === '' ? 'dshp-summary dshp-muted' : 'dshp-summary'}>
+        {thread.summary === '' ? t('thread.nosummary') : thread.summary}
+      </p>
+      {thread.checklist.length > 0 ? (
+        <div className="dshp-checklist">
+          <div className="dshp-progress" role="progressbar" aria-valuemin={0} aria-valuemax={thread.checklist.length} aria-valuenow={completed}>
+            <span style={{ width: `${(completed / thread.checklist.length) * 100}%` }} />
+          </div>
+          <ul>
+            {thread.checklist.map((item, index) => (
+              <li key={index} className={`dshp-check dshp-check-${item.status}`}>
+                <span aria-hidden="true">{item.status === 'completed' ? '✓' : item.status === 'in_progress' ? '✱' : '○'}</span>
+                {item.content}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      <details className="dshp-brief">
+        <summary>{t('thread.brief')}</summary>
+        <p>{thread.brief}</p>
+      </details>
+      {replying ? (
+        <div className="dshp-reply">
+          <textarea className="dshp-input" rows={2} autoFocus value={reply} placeholder={t('thread.reply.placeholder')} onChange={(event) => { setReply(event.target.value) }} />
+          <div className="dshp-row dshp-row-end">
+            <button type="button" className="dshp-button" onClick={() => { setReplying(false) }}>{t('form.cancel')}</button>
+            <button type="button" className="dshp-button dshp-button-primary" disabled={reply.trim() === ''} onClick={send}>{t('thread.reply.send')}</button>
+          </div>
+        </div>
+      ) : (
+        <footer className="dshp-row">
+          <button type="button" className="dshp-button" onClick={() => { openSession(thread.sessionId) }}>{t('thread.open')}</button>
+          <button type="button" className="dshp-button" onClick={() => { setReplying(true) }}>{t('thread.reply')}</button>
+          <button
+            type="button" className="dshp-button dshp-button-quiet"
+            onClick={() => { void run(() => api.updateThread(project.id, thread.id, { resolved: !thread.resolved }).then(() => undefined)) }}
+          >
+            {t(thread.resolved ? 'thread.reopen' : 'thread.resolve')}
+          </button>
+        </footer>
+      )}
+    </article>
+  )
+}
+
+function ThreadsTab({ project, t, api, run, openSession }: { project: ProjectView; t: T; api: Api; run: Run; openSession: (id: string) => void }) {
+  const [message, setMessage] = useState('')
+  const [direct, setDirect] = useState(false)
+  const [title, setTitle] = useState('')
+  const [notice, setNotice] = useState(false)
+  const groups = useMemo(() => {
+    const open = project.threads.filter(thread => !thread.resolved)
+    const newest = (a: ThreadView, b: ThreadView): number => b.updatedAt - a.updatedAt
+    return [
+      { key: 'group.attention' as const, threads: open.filter(needsAttention).sort(newest) },
+      { key: 'group.working' as const, threads: open.filter(thread => thread.state === 'working' && !needsAttention(thread)).sort(newest) },
+      { key: 'group.done' as const, threads: open.filter(thread => thread.state === 'done').sort(newest) },
+      { key: 'group.resolved' as const, threads: project.threads.filter(thread => thread.resolved).sort(newest) },
+    ].filter(group => group.threads.length > 0)
+  }, [project.threads])
+  const send = (): void => {
+    void run(async () => {
+      if (direct) await api.startThread(project.id, { title, brief: message })
+      else await api.coordinator(project.id, chatTitle(project, t), message)
+      setNotice(!direct)
+      setMessage('')
+      setTitle('')
+      setDirect(false)
+    })
+  }
+  return (
+    <div className="dshp-stack">
+      <div className="dshp-card dshp-composer">
+        {direct ? (
+          <input className="dshp-input" value={title} placeholder={t('thread.title.placeholder')} aria-label={t('thread.title')} onChange={(event) => { setTitle(event.target.value) }} />
+        ) : null}
+        <textarea
+          className="dshp-input" rows={3} value={message}
+          placeholder={t(direct ? 'thread.brief.placeholder' : 'chat.placeholder')}
+          onChange={(event) => { setMessage(event.target.value); setNotice(false) }}
+        />
+        <div className="dshp-row">
+          <label className="dshp-toggle">
+            <input type="checkbox" checked={direct} onChange={(event) => { setDirect(event.target.checked) }} />
+            {t('thread.new')}
+          </label>
+          <span className="dshp-grow dshp-muted">{notice ? t('chat.sent') : ''}</span>
+          <button
+            type="button" className="dshp-button dshp-button-primary"
+            disabled={message.trim() === '' || (direct && title.trim() === '')} onClick={send}
+          >
+            {t(direct ? 'thread.start' : 'chat.send')}
+          </button>
+        </div>
+      </div>
+      {groups.length === 0 ? <p className="dshp-muted dshp-empty-line">{t('threads.empty')}</p> : null}
+      {groups.map(group => (
+        <section key={group.key} className="dshp-stack">
+          <h3 className="dshp-group">{t(group.key)} <span className="dshp-count">{group.threads.length}</span></h3>
+          {group.threads.map(thread => (
+            <ThreadCard key={thread.id} project={project} thread={thread} t={t} api={api} run={run} openSession={openSession} />
+          ))}
+        </section>
+      ))}
+    </div>
+  )
+}
+
+function MemoryTab({ project, t, api, run, stamp }: { project: ProjectView; t: T; api: Api; run: Run; stamp: string }) {
+  const [documents, setDocuments] = useState<readonly FileEntry[]>([])
+  const [selected, setSelected] = useState<string | undefined>('MEMORY.md')
+  const [content, setContent] = useState('')
+  const [loaded, setLoaded] = useState('')
+  const [adding, setAdding] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [saved, setSaved] = useState(false)
+  const reload = useCallback(() => run(async () => { setDocuments((await api.memoryList(project.id)).documents) }), [api, project.id, run])
+  // Threads write memory while this tab is open, so the list follows the Host's change counter.
+  useEffect(() => { void reload() }, [reload, stamp])
+  useEffect(() => {
+    if (selected === undefined) return
+    let current = true
+    void run(async () => {
+      const next = (await api.memoryRead(project.id, selected)).content
+      if (!current) return
+      setContent(next)
+      setLoaded(next)
+      setSaved(false)
+    })
+    return () => { current = false }
+  }, [api, project.id, run, selected])
+  const dirty = content !== loaded
+  const add = (): void => {
+    const path = newName.trim().endsWith('.md') ? newName.trim() : `${newName.trim()}.md`
+    void run(async () => {
+      await api.memoryWrite(project.id, path, `# ${path.replace(/\.md$/, '')}\n`)
+      setAdding(false)
+      setNewName('')
+      await reload()
+      setSelected(path)
+    })
+  }
+  return (
+    <div className="dshp-stack">
+      <p className="dshp-muted">{t('memory.hint')}</p>
+      <div className="dshp-split">
+        <nav className="dshp-doclist">
+          {documents.map(document => (
+            <button
+              key={document.path} type="button"
+              className={document.path === selected ? 'dshp-doc dshp-doc-active' : 'dshp-doc'}
+              onClick={() => { setSelected(document.path) }}
+            >
+              <span className="dshp-mono">{document.path}</span>
+              <span className="dshp-meta">{formatBytes(document.size)}</span>
+            </button>
+          ))}
+          {adding ? (
+            <form className="dshp-row" onSubmit={(event) => { event.preventDefault(); add() }}>
+              <input className="dshp-input dshp-mono" autoFocus value={newName} placeholder={t('memory.new.placeholder')} onChange={(event) => { setNewName(event.target.value) }} />
+            </form>
+          ) : (
+            <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { setAdding(true) }}>+ {t('memory.new')}</button>
+          )}
+        </nav>
+        {selected === undefined ? <p className="dshp-muted">{t('memory.empty')}</p> : (
+          <div className="dshp-editor">
+            <textarea className="dshp-input dshp-mono dshp-editor-text" value={content} spellCheck={false} onChange={(event) => { setContent(event.target.value); setSaved(false) }} />
+            <div className="dshp-row dshp-row-end">
+              <span className="dshp-grow dshp-muted">{saved ? t('memory.saved') : ''}</span>
+              {selected === 'MEMORY.md' ? null : (
+                <button
+                  type="button" className="dshp-button dshp-button-danger"
+                  onClick={() => { void run(async () => { await api.memoryDelete(project.id, selected); setSelected('MEMORY.md'); await reload() }) }}
+                >
+                  {t('memory.delete')}
+                </button>
+              )}
+              <button
+                type="button" className="dshp-button dshp-button-primary" disabled={!dirty}
+                onClick={() => { void run(async () => { await api.memoryWrite(project.id, selected, content); setLoaded(content); setSaved(true); await reload() }) }}
+              >
+                {t('memory.save')}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function FilesTab({ project, t, api, run, stamp }: { project: ProjectView; t: T; api: Api; run: Run; stamp: string }) {
+  const [files, setFiles] = useState<readonly FileEntry[]>([])
+  const picker = useRef<HTMLInputElement>(null)
+  const reload = useCallback(() => run(async () => { setFiles((await api.filesList(project.id)).files) }), [api, project.id, run])
+  useEffect(() => { void reload() }, [reload, stamp])
+  const upload = (list: FileList | null): void => {
+    if (list === null || list.length === 0) return
+    void run(async () => {
+      for (const file of Array.from(list)) await api.fileUpload(project.id, file.name, file)
+      if (picker.current !== null) picker.current.value = ''
+      await reload()
+    })
+  }
+  return (
+    <div className="dshp-stack">
+      <div className="dshp-row">
+        <p className="dshp-muted dshp-grow">{t('files.hint')} <code className="dshp-mono">{project.sharedDir}</code></p>
+        <input ref={picker} type="file" multiple hidden onChange={(event) => { upload(event.target.files) }} />
+        <button type="button" className="dshp-button dshp-button-primary" onClick={() => { picker.current?.click() }}>{t('files.upload')}</button>
+      </div>
+      {files.length === 0 ? <p className="dshp-muted dshp-empty-line">{t('files.empty')}</p> : (
+        <ul className="dshp-card dshp-files">
+          {files.map(file => (
+            <li key={file.path} className="dshp-file">
+              <span className="dshp-mono dshp-grow">{file.path}</span>
+              <span className="dshp-meta">{formatBytes(file.size)} · {relativeTime(file.updatedAt, t)}</span>
+              <a className="dshp-button" href={api.fileUrl(project.id, file.path)} download>{t('files.download')}</a>
+              <button
+                type="button" className="dshp-button dshp-button-quiet"
+                onClick={() => { void run(async () => { await api.fileDelete(project.id, file.path); await reload() }) }}
+              >
+                {t('files.delete')}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+function SettingsTab({ project, t, api, run, onDeleted }: { project: ProjectView; t: T; api: Api; run: Run; onDeleted: () => void }) {
+  const [name, setName] = useState(project.name)
+  const [instructions, setInstructions] = useState(project.instructions)
+  const [saved, setSaved] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const dirty = name !== project.name || instructions !== project.instructions
+  return (
+    <div className="dshp-stack">
+      <div className="dshp-card dshp-form">
+        <Field label={t('form.name')}>
+          <input className="dshp-input" value={name} onChange={(event) => { setName(event.target.value); setSaved(false) }} />
+        </Field>
+        <Field label={t('form.instructions')}>
+          <textarea className="dshp-input" rows={10} value={instructions} placeholder={t('form.instructions.placeholder')} onChange={(event) => { setInstructions(event.target.value); setSaved(false) }} />
+        </Field>
+        <dl className="dshp-facts">
+          <dt>{t('settings.cwd')}</dt><dd className="dshp-mono">{project.cwd}</dd>
+          <dt>{t('settings.shared')}</dt><dd className="dshp-mono">{project.sharedDir}</dd>
+        </dl>
+        <div className="dshp-row dshp-row-end">
+          <span className="dshp-grow dshp-muted">{saved ? t('settings.saved') : ''}</span>
+          <button
+            type="button" className="dshp-button dshp-button-primary" disabled={!dirty || name.trim() === ''}
+            onClick={() => { void run(async () => { await api.updateProject(project.id, { name, instructions }); setSaved(true) }) }}
+          >
+            {t('settings.save')}
+          </button>
+        </div>
+      </div>
+      <div className="dshp-card dshp-row">
+        <p className="dshp-muted dshp-grow">{t('settings.delete.hint')}</p>
+        {confirming ? (
+          <>
+            <button type="button" className="dshp-button" onClick={() => { setConfirming(false) }}>{t('form.cancel')}</button>
+            <button type="button" className="dshp-button dshp-button-danger" onClick={() => { void run(async () => { await api.deleteProject(project.id); onDeleted() }) }}>{t('settings.delete.confirm')}</button>
+          </>
+        ) : (
+          <button type="button" className="dshp-button dshp-button-danger" onClick={() => { setConfirming(true) }}>{t('settings.delete')}</button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function ProjectDetail({ project, t, api, run, stamp, openSession, onDeleted }: {
+  project: ProjectView; t: T; api: Api; run: Run; stamp: string; openSession: (id: string) => void; onDeleted: () => void
+}) {
+  const [tab, setTab] = useState<Tab>('threads')
+  const tabs: readonly Tab[] = ['threads', 'memory', 'files', 'settings']
+  const openChat = (): void => {
+    void run(async () => { openSession((await api.coordinator(project.id, chatTitle(project, t))).sessionId) })
+  }
+  return (
+    <section className="dshp-detail">
+      <header className="dshp-detail-head">
+        <div className="dshp-grow">
+          <h2 className="dshp-project-name">{project.name}</h2>
+          <p className="dshp-meta dshp-mono">{project.cwd}</p>
+        </div>
+        <button type="button" className="dshp-button dshp-button-primary" onClick={openChat}>
+          {project.coordinator?.running === true ? <span className="dshp-pulse" aria-hidden="true" /> : null}
+          {t('chat.open')}
+        </button>
+      </header>
+      <div className="dshp-tabs" role="tablist">
+        {tabs.map(name => (
+          <button key={name} type="button" role="tab" aria-selected={tab === name} className={tab === name ? 'dshp-tab dshp-tab-active' : 'dshp-tab'} onClick={() => { setTab(name) }}>
+            {t(`tab.${name}`)}
+            {name === 'threads' ? <span className="dshp-count">{project.threads.filter(thread => !thread.resolved).length}</span> : null}
+          </button>
+        ))}
+      </div>
+      <div className="dshp-tabpanel" role="tabpanel">
+        {tab === 'threads' ? <ThreadsTab project={project} t={t} api={api} run={run} openSession={openSession} /> : null}
+        {tab === 'memory' ? <MemoryTab project={project} t={t} api={api} run={run} stamp={stamp} /> : null}
+        {tab === 'files' ? <FilesTab project={project} t={t} api={api} run={run} stamp={stamp} /> : null}
+        {tab === 'settings' ? <SettingsTab key={project.id} project={project} t={t} api={api} run={run} onDeleted={onDeleted} /> : null}
+      </div>
+    </section>
+  )
+}
+
+/**
+ * The page behind the sidebar's Projects entry.
+ * @param props - the locale function, the API client and the navigation action injected at registration.
+ * @returns the panel.
+ */
+export function ProjectsPage({ t, api, openSession }: ProjectsPageProps) {
+  const [error, setError] = useState<string | undefined>(undefined)
+  const [selected, setSelected] = useState<string | undefined>(undefined)
+  const [creating, setCreating] = useState(false)
+  const report = useCallback((message: string) => { setError(message) }, [])
+  const { projects, refresh, stamp } = useProjects(api, report)
+  const run = useCallback<Run>(async (work) => {
+    try {
+      await work()
+      setError(undefined)
+      await refresh()
+      return true
+    } catch (failure: unknown) {
+      setError(failure instanceof ApiError || failure instanceof Error ? failure.message : String(failure))
+      return false
+    }
+  }, [refresh])
+  const current = projects?.find(project => project.id === selected) ?? projects?.[0]
+  return (
+    <div className="dshp-root">
+      <aside className="dshp-rail">
+        <header className="dshp-rail-head">
+          <h1 className="dshp-title">{t('title')}</h1>
+          <button type="button" className="dshp-button" onClick={() => { setCreating(true) }}>+ {t('new')}</button>
+        </header>
+        <nav className="dshp-projects">
+          {(projects ?? []).map((project) => {
+            const open = project.threads.filter(thread => !thread.resolved)
+            const attention = open.filter(needsAttention).length
+            const running = project.coordinator?.running === true || open.some(thread => thread.running)
+            return (
+              <button
+                key={project.id} type="button"
+                className={project.id === current?.id && !creating ? 'dshp-project dshp-project-active' : 'dshp-project'}
+                onClick={() => { setSelected(project.id); setCreating(false) }}
+              >
+                <span className="dshp-project-label">{project.name}</span>
+                {running ? <span className="dshp-pulse" aria-label={t('state.running')} /> : null}
+                {attention > 0 ? <span className="dshp-count dshp-count-attention">{attention}</span> : null}
+              </button>
+            )
+          })}
+        </nav>
+      </aside>
+      <main className="dshp-main">
+        {error === undefined ? null : (
+          <div className="dshp-error" role="alert">
+            <span className="dshp-grow">{error}</span>
+            <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { setError(undefined) }}>{t('error.dismiss')}</button>
+          </div>
+        )}
+        {creating ? (
+          <NewProjectForm t={t} api={api} run={run} onDone={(id) => { setCreating(false); if (id !== undefined) setSelected(id) }} />
+        ) : projects === undefined ? null : current === undefined ? (
+          <div className="dshp-empty">
+            <h2>{t('empty.title')}</h2>
+            <p>{t('empty.body')}</p>
+            <button type="button" className="dshp-button dshp-button-primary" onClick={() => { setCreating(true) }}>{t('new')}</button>
+          </div>
+        ) : (
+          <ProjectDetail key={current.id} project={current} t={t} api={api} run={run} stamp={stamp} openSession={openSession} onDeleted={() => { setSelected(undefined) }} />
+        )}
+      </main>
+    </div>
+  )
+}

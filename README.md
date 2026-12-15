@@ -1,5 +1,7 @@
 # dsproj：在 DeepSeek harness 中实现 Claude Code 的 projects
 
+> **dsh 插件版在 [`dsh-projects/`](dsh-projects/README.md)**：把 projects 做成了 DeepSeek Harness（`dsh`）的插件，带 Web 界面。下面是早先的独立命令行版 `dsproj`。
+
 `dsproj` 是一个基于 DeepSeek API 的智能体 harness，实现了 Claude Code projects 的核心机制：
 
 | 概念 | 说明 |
