@@ -1,0 +1,212 @@
+/**
+ * The Projects panel's HTTP API. Fetch-style and free of dsh imports: the plugin entry mounts `handle`
+ * on the Host web server behind its authentication, and tests call it directly.
+ */
+import { MAX_SHARED_FILE_BYTES, ProjectError, type ProjectRecord, type ProjectStore, type ThreadRecord } from './store.ts'
+
+export const API_PREFIX = '/dsh-projects/api'
+/** Mutations must carry this header: a cross-site page cannot set it without a preflight the Host never grants. */
+export const INTENT_HEADER = 'x-dsh-projects'
+export const MAX_UPLOAD_BYTES = MAX_SHARED_FILE_BYTES
+/** A thread that is neither running nor reported for this long is shown as stopped. */
+const STOPPED_AFTER_MS = 5000
+
+/** The session operations the API needs; the runtime implements them, tests fake them. */
+export interface SessionActivity {
+  readonly running: boolean
+  /** What a running session is waiting on the person for, if anything. */
+  readonly waiting: 'approval' | 'question' | 'other' | null
+}
+
+export interface ApiRuntime {
+  activity(sessionId: string): Promise<SessionActivity>
+  ensureCoordinator(projectId: string, title?: string): Promise<string>
+  startThread(projectId: string, input: { title: string; brief: string }, sender: { kind: 'user' }): Promise<ThreadRecord>
+  messageThread(projectId: string, threadId: string, text: string, sender: { kind: 'user' }): Promise<string>
+  messageCoordinator(projectId: string, text: string, sender: { kind: 'user' }, prefix?: string, title?: string): Promise<{ messageId: string; sessionId: string }>
+}
+
+const json = (status: number, body: unknown): Response => new Response(JSON.stringify(body), {
+  status,
+  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+})
+
+const failure = (status: number, code: string, message: string): Response => json(status, { error: { code, message } })
+
+async function projectView(store: ProjectStore, runtime: ApiRuntime, project: ProjectRecord) {
+  const now = Date.now()
+  return {
+    id: project.id,
+    name: project.name,
+    instructions: project.instructions,
+    cwd: project.cwd,
+    sharedDir: store.filesDir(project.id),
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
+    coordinator: project.coordinatorSessionId === undefined
+      ? null
+      : { sessionId: project.coordinatorSessionId, ...await runtime.activity(project.coordinatorSessionId) },
+    threads: await Promise.all(project.threads.map(async (thread) => {
+      const activity = await runtime.activity(thread.sessionId)
+      // `working` is a claim only a running session can back; one that went quiet without reporting has stopped.
+      const stopped = thread.state === 'working' && !activity.running && now - thread.updatedAt > STOPPED_AFTER_MS
+      return { ...thread, ...activity, state: stopped ? 'stopped' as const : thread.state }
+    })),
+  }
+}
+
+async function body(request: Request): Promise<Record<string, unknown>> {
+  const raw = await request.text()
+  if (raw.trim() === '') return {}
+  let parsed: unknown
+  try { parsed = JSON.parse(raw) } catch { throw new ProjectError('invalid', 'request body must be JSON') }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new ProjectError('invalid', 'request body must be a JSON object')
+  return parsed as Record<string, unknown>
+}
+
+function stringField(source: Record<string, unknown>, key: string): string | undefined {
+  const value = source[key]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') throw new ProjectError('invalid', `"${key}" must be text`)
+  return value
+}
+
+function requiredPath(url: URL): string {
+  const path = url.searchParams.get('path')
+  if (path === null || path === '') throw new ProjectError('invalid', 'the "path" query parameter is required')
+  return path
+}
+
+/**
+ * Answer one API request.
+ * @param request - request whose URL path starts with {@link API_PREFIX}; the caller has already authenticated it.
+ * @param store - durable project state.
+ * @param runtime - session operations.
+ * @returns the JSON or file response; failures carry `{ error: { code, message } }`.
+ */
+export async function handle(request: Request, store: ProjectStore, runtime: ApiRuntime): Promise<Response> {
+  const url = new URL(request.url)
+  const method = request.method.toUpperCase()
+  const parts = url.pathname.slice(API_PREFIX.length).split('/').filter(part => part !== '').map(decodeURIComponent)
+  if (method !== 'GET' && method !== 'HEAD' && request.headers.get(INTENT_HEADER) !== '1') {
+    return failure(403, 'forbidden', `mutations require the ${INTENT_HEADER} header`)
+  }
+  try {
+    if (parts.length === 1 && parts[0] === 'state' && method === 'GET') {
+      const known = url.searchParams.get('revision')
+      // Activity lives outside the store, so it is part of the revision too.
+      const projects = await Promise.all(store.list().map(project => projectView(store, runtime, project)))
+      const mark = (entry: SessionActivity, state = ''): string => `${entry.running ? 'r' : ''}${entry.waiting ?? ''}${state}`
+      const live = projects.flatMap(project => [
+        ...(project.coordinator === null ? [] : [mark(project.coordinator)]),
+        ...project.threads.map(thread => mark(thread, thread.state)),
+      ]).join(',')
+      const revision = `${store.revision}:${live}`
+      if (known === revision) return json(200, { revision, unchanged: true })
+      return json(200, { revision, projects })
+    }
+    if (parts[0] !== 'projects') return failure(404, 'not_found', 'unknown endpoint')
+    if (parts.length === 1) {
+      if (method !== 'POST') return failure(405, 'method_not_allowed', 'use POST')
+      const input = await body(request)
+      const name = stringField(input, 'name')
+      if (name === undefined) throw new ProjectError('invalid', 'a project needs a name')
+      const project = store.create({ name, cwd: stringField(input, 'cwd'), instructions: stringField(input, 'instructions') })
+      return json(201, { project: await projectView(store, runtime, project) })
+    }
+    const projectId = parts[1]!
+    const section = parts[2]
+    if (section === undefined) {
+      if (method === 'DELETE') {
+        store.remove(projectId)
+        return json(200, { deleted: true })
+      }
+      if (method !== 'POST') return failure(405, 'method_not_allowed', 'use POST or DELETE')
+      const input = await body(request)
+      const project = store.update(projectId, { name: stringField(input, 'name'), instructions: stringField(input, 'instructions') })
+      return json(200, { project: await projectView(store, runtime, project) })
+    }
+    if (section === 'coordinator' && method === 'POST') {
+      const input = await body(request)
+      const message = stringField(input, 'message')
+      // The browser names the coordinator's session in the person's language the first time it is needed.
+      const title = stringField(input, 'title')
+      if (message !== undefined && message.trim() !== '') {
+        const sent = await runtime.messageCoordinator(projectId, message, { kind: 'user' }, '', title)
+        return json(200, { sessionId: sent.sessionId, messageId: sent.messageId })
+      }
+      return json(200, { sessionId: await runtime.ensureCoordinator(projectId, title) })
+    }
+    if (section === 'threads') {
+      const threadId = parts[3]
+      if (method !== 'POST') return failure(405, 'method_not_allowed', 'use POST')
+      const input = await body(request)
+      if (threadId === undefined) {
+        const thread = await runtime.startThread(projectId, {
+          title: stringField(input, 'title') ?? '', brief: stringField(input, 'brief') ?? '',
+        }, { kind: 'user' })
+        return json(201, { thread })
+      }
+      const title = stringField(input, 'title')
+      if (title !== undefined) store.renameThread(projectId, threadId, title)
+      if (typeof input.resolved === 'boolean') store.setResolved(projectId, threadId, input.resolved)
+      const message = stringField(input, 'message')
+      if (message !== undefined && message.trim() !== '') await runtime.messageThread(projectId, threadId, message, { kind: 'user' })
+      return json(200, { thread: store.thread(projectId, threadId) })
+    }
+    if (section === 'memory') {
+      if (parts[3] === undefined && method === 'GET') return json(200, { documents: store.memoryList(projectId) })
+      if (parts[3] !== 'doc') return failure(404, 'not_found', 'unknown endpoint')
+      const path = requiredPath(url)
+      if (method === 'GET') return json(200, { path, content: store.memoryRead(projectId, path) })
+      if (method === 'PUT') {
+        const content = stringField(await body(request), 'content')
+        if (content === undefined) throw new ProjectError('invalid', '"content" is required')
+        return json(200, store.memoryWrite(projectId, path, content))
+      }
+      if (method === 'DELETE') {
+        store.memoryDelete(projectId, path)
+        return json(200, { deleted: true })
+      }
+      return failure(405, 'method_not_allowed', 'use GET, PUT or DELETE')
+    }
+    if (section === 'files') {
+      if (parts[3] === undefined && method === 'GET') return json(200, { files: store.filesList(projectId) })
+      if (parts[3] !== 'raw') return failure(404, 'not_found', 'unknown endpoint')
+      const path = requiredPath(url)
+      if (method === 'GET') {
+        const data = store.fileRead(projectId, path)
+        const name = path.split('/').at(-1) ?? 'file'
+        // Always a download of opaque bytes: a shared file must never render as a page of this origin.
+        return new Response(new Uint8Array(data), {
+          status: 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+            'x-content-type-options': 'nosniff',
+            'cache-control': 'no-store',
+          },
+        })
+      }
+      if (method === 'PUT') {
+        const declared = Number(request.headers.get('content-length') ?? '0')
+        if (declared > MAX_UPLOAD_BYTES) return failure(413, 'too_large', `a shared file is at most ${MAX_UPLOAD_BYTES} bytes`)
+        const data = new Uint8Array(await request.arrayBuffer())
+        if (data.byteLength > MAX_UPLOAD_BYTES) return failure(413, 'too_large', `a shared file is at most ${MAX_UPLOAD_BYTES} bytes`)
+        return json(200, store.fileWrite(projectId, path, data))
+      }
+      if (method === 'DELETE') {
+        store.fileDelete(projectId, path)
+        return json(200, { deleted: true })
+      }
+      return failure(405, 'method_not_allowed', 'use GET, PUT or DELETE')
+    }
+    return failure(404, 'not_found', 'unknown endpoint')
+  } catch (error: unknown) {
+    if (error instanceof ProjectError) {
+      return failure(error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400, error.code, error.message)
+    }
+    const message = error instanceof Error ? error.message : String(error)
+    return failure(500, 'internal', message)
+  }
+}

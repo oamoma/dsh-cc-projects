@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { policySection, runtimeContext } from '../src/prompts.ts'
+import { ProjectError, ProjectStore, safeJoin } from '../src/store.ts'
+
+const fresh = (): ProjectStore => new ProjectStore(mkdtempSync(join(tmpdir(), 'dsh-projects-')))
+
+test('a project persists with its threads and is found again by session', () => {
+  const store = fresh()
+  const project = store.create({ name: '官网 Redesign', instructions: ' 用中文回复 ' })
+  assert.equal(project.id, 'redesign')
+  assert.equal(project.instructions, '用中文回复')
+  store.setCoordinator(project.id, 'session-c')
+  const thread = store.addThread(project.id, { sessionId: 'session-1', title: 'Fix export', brief: 'do it', startedBy: 'coordinator' })
+  assert.equal(thread.id, 't1')
+  assert.equal(store.addThread(project.id, { sessionId: 'session-2', title: '', brief: 'b', startedBy: 'user' }).id, 't2')
+
+  const reopened = new ProjectStore(store.root)
+  assert.equal(reopened.roleOf('session-c')?.role, 'coordinator')
+  const role = reopened.roleOf('session-1')
+  assert.equal(role?.role === 'thread' ? role.thread.title : undefined, 'Fix export')
+  assert.equal(reopened.roleOf('session-unknown'), undefined)
+})
+
+test('project ids stay unique and names are required', () => {
+  const store = fresh()
+  assert.equal(store.create({ name: 'Demo' }).id, 'demo')
+  assert.equal(store.create({ name: 'Demo' }).id, 'demo-2')
+  assert.equal(store.create({ name: '演示' }).id, 'project')
+  assert.throws(() => store.create({ name: '  ' }), ProjectError)
+  assert.throws(() => store.create({ name: 'x', cwd: '/definitely/not/here' }), /not an existing folder/)
+})
+
+test('a report records state and summary and reopens a resolved thread', () => {
+  const store = fresh()
+  const project = store.create({ name: 'p' })
+  store.addThread(project.id, { sessionId: 's1', title: 't', brief: 'b', startedBy: 'user' })
+  store.setResolved(project.id, 't1', true)
+  const reported = store.report(project.id, 't1', { state: 'review_ready', summary: ' done, see a.md ' })
+  assert.equal(reported.state, 'review_ready')
+  assert.equal(reported.summary, 'done, see a.md')
+  assert.equal(reported.resolved, false)
+  assert.equal(reported.reports.length, 1)
+  store.setChecklist(project.id, 't1', [{ content: 'a', status: 'completed' }, { content: 'b', status: 'pending' }])
+  assert.equal(store.thread(project.id, 't1').checklist.length, 2)
+  assert.throws(() => store.thread(project.id, 't9'), /does not exist/)
+})
+
+test('memory documents are indexed once and bounded to the memory folder', () => {
+  const store = fresh()
+  const project = store.create({ name: 'p' })
+  store.memoryWrite(project.id, 'deploy.md', '# Deploy\nUse staging first.')
+  store.memoryWrite(project.id, 'deploy.md', 'more', 'append')
+  assert.equal(store.memoryRead(project.id, 'deploy.md'), '# Deploy\nUse staging first.\nmore')
+  assert.equal(store.memoryIndex(project.id), '- [deploy.md](deploy.md): Deploy\n')
+  assert.deepEqual(store.memoryList(project.id).map(entry => entry.path), ['MEMORY.md', 'deploy.md'])
+  assert.throws(() => store.memoryWrite(project.id, '../escape.md', 'x'), /outside the project folder/)
+  assert.throws(() => store.memoryWrite(project.id, 'notes.txt', 'x'), /markdown/)
+  assert.throws(() => store.memoryDelete(project.id, 'MEMORY.md'), /cannot be deleted/)
+  store.memoryDelete(project.id, 'deploy.md')
+  assert.throws(() => store.memoryRead(project.id, 'deploy.md'), /does not exist/)
+})
+
+test('shared files accept uploads and copies from the working directory only', () => {
+  const store = fresh()
+  const project = store.create({ name: 'p' })
+  writeFileSync(join(project.cwd, 'report.md'), 'hello')
+  assert.deepEqual(store.fileImport(project.id, 'report.md', 'out/report.md'), { path: 'out/report.md', bytes: 5 })
+  assert.equal(store.fileRead(project.id, 'out/report.md').toString(), 'hello')
+  const outside = join(mkdtempSync(join(tmpdir(), 'dsh-outside-')), 'secret.txt')
+  writeFileSync(outside, 'secret')
+  assert.throws(() => store.fileImport(project.id, outside), /outside the project working directory/)
+  symlinkSync(outside, join(project.cwd, 'link.txt'))
+  assert.throws(() => store.fileImport(project.id, 'link.txt'), /outside the project working directory/)
+  store.fileWrite(project.id, 'a.bin', new Uint8Array([1, 2, 3]))
+  assert.deepEqual(store.filesList(project.id).map(entry => entry.path), ['a.bin', 'out/report.md'])
+  assert.throws(() => store.fileRead(project.id, '../project.json'), /outside the project folder/)
+})
+
+test('removing a project keeps a working directory that still holds work', () => {
+  const store = fresh()
+  const project = store.create({ name: 'p' })
+  store.addThread(project.id, { sessionId: 's1', title: 't', brief: 'b', startedBy: 'user' })
+  writeFileSync(join(project.cwd, 'keep.txt'), 'keep')
+  store.remove(project.id)
+  assert.equal(store.roleOf('s1'), undefined)
+  assert.equal(store.list().length, 0)
+  assert.equal(readFileSync(join(project.cwd, 'keep.txt'), 'utf8'), 'keep')
+})
+
+test('safeJoin normalizes separators and refuses traversal', () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-base-'))
+  mkdirSync(join(base, 'a'))
+  assert.equal(safeJoin(base, '/a\\b.md').relative, 'a/b.md')
+  for (const bad of ['..', '../x', 'a/../../x', '']) assert.throws(() => safeJoin(base, bad), ProjectError)
+})
+
+test('prompts give each role its policy, the instructions and the memory index', () => {
+  const store = fresh()
+  const project = store.create({ name: 'Site', instructions: 'Reply in Chinese.' })
+  store.setCoordinator(project.id, 'c')
+  store.addThread(project.id, { sessionId: 's1', title: 'Fix export', brief: 'b', startedBy: 'coordinator' })
+  const coordinator = store.roleOf('c')!
+  const thread = store.roleOf('s1')!
+  assert.match(policySection(coordinator, '/shared'), /You are the coordinator/)
+  assert.match(policySection(coordinator, '/shared'), /Reply in Chinese\./)
+  assert.match(policySection(thread, '/shared'), /This thread is t1, titled "Fix export"/)
+  assert.match(runtimeContext(coordinator, ''), /project memory is empty[\s\S]*t1 "Fix export" \[working\]/)
+  assert.doesNotMatch(runtimeContext(thread, '- [a.md](a.md)'), /project_threads/)
+})

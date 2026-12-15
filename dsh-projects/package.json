@@ -1,0 +1,67 @@
+{
+  "name": "dsh-projects",
+  "version": "0.1.0",
+  "description": "Claude Code style projects for DeepSeek Harness (dsh): a coordinator, threads with states, shared memory and shared files, with a Projects panel in the Web UI",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "projects"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oamoma/dsh-cc-projects.git",
+    "directory": "dsh-projects"
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.2 <0.4.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "check": "node scripts/check-bundle.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-home-paths": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/schemastery": "^3.20.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.2",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,80 @@
+/** Model-facing text: role policy, project instructions and the shared memory index. */
+import type { ProjectRecord, SessionRole, ThreadRecord } from './store.ts'
+
+const MAX_INDEX_CHARS = 6000
+
+const COORDINATOR_POLICY = `You are the coordinator of this project. The person talks to you in this session, the project chat.
+
+How a project works:
+- A project is where a person works on several pieces of work around one goal. Each piece of work gets its own thread: an independent session with its own context that works in the project's working directory.
+- You start threads with project_thread_start and talk to them with project_thread_message. Threads report back with their state and a summary; a report arrives here as a message from that thread.
+- Answer short questions yourself. Start a thread for anything that takes real work: a change, an investigation, a document. Give one thread one goal, and write its brief so that it stands on its own: the goal, what is already known, and what done looks like. The thread does not see this conversation.
+- Check project_thread_list before starting a thread, so that follow-up work goes to the thread that already has the context.
+- When a thread reports, tell the person the outcome in one or two sentences. Do not answer a thread's report unless it asks for something or you need to redirect it.
+- Thread states: working, blocked (waiting on the person or on you), review_ready (delivered, waiting for review), done, failed.`
+
+const THREAD_POLICY = `You are working in a thread of a project. A thread is one piece of work with its own session; the coordinator or the person started it with the brief in your first message.
+
+How to work:
+- Do the work in the project's working directory. Keep going until the work is done or you are blocked on a person.
+- Keep your progress visible with project_checklist: post the steps when you start and update them as each one completes.
+- Before you stop, call project_report once with your state and a short summary that leads with the outcome: review_ready when you delivered something to review, done when nothing is left, blocked when you need an answer (say exactly what you need), failed when you could not do it. The coordinator and the person see that report; they do not see the rest of this session unless they open it.
+- Use project_message_coordinator only for something the coordinator must act on now, such as work that belongs in another thread.`
+
+const SHARED_POLICY = `Shared memory: the project has a memory folder of markdown documents that every session of the project reads and writes, with MEMORY.md as its index. Its current index is given to you as runtime context. Read a document with project_memory_read before relying on it. When you learn something a later thread would otherwise have to ask the person again (a decision, a preference, where something lives), save it with project_memory_write in the same turn: one document per subject, updated in place, and one index line pointing to it. Do not save what the repository already records or what only matters to this thread.
+
+Shared files: the project has a shared folder for files the person or another thread should receive. You can read it directly. It is outside the working directory, so do not write into it yourself: write the file in the working directory and copy it in with project_file_save. Keep scratch work out of it.`
+
+function threadLine(thread: ThreadRecord): string {
+  const summary = thread.summary === '' ? '' : ` — ${thread.summary.replace(/\s+/g, ' ').slice(0, 160)}`
+  return `- ${thread.id} "${thread.title}" [${thread.state}${thread.resolved ? ', resolved' : ''}]${summary}`
+}
+
+/**
+ * The stable system prompt section for a session of a project.
+ * @param role - the session's project and role.
+ * @param sharedFilesDir - absolute path of the project's shared folder.
+ * @returns the section text; it changes only when the project's name or instructions change.
+ */
+export function policySection(role: SessionRole, sharedFilesDir: string): string {
+  const { project } = role
+  const head = role.role === 'coordinator'
+    ? COORDINATOR_POLICY
+    : `${THREAD_POLICY}\n\nThis thread is ${role.thread.id}, titled "${role.thread.title}".`
+  const instructions = project.instructions === ''
+    ? ''
+    : `\n\n<project_instructions>\nThe person's standing instructions for every session of this project:\n${project.instructions}\n</project_instructions>`
+  return `# Project: ${project.name}\n\n${head}\n\n${SHARED_POLICY}\n\nProject working directory: ${project.cwd}\nProject shared folder: ${sharedFilesDir}${instructions}`
+}
+
+/**
+ * The changing facts of a project, recorded as runtime context only when they differ from the last snapshot.
+ * @param role - the session's project and role.
+ * @param memoryIndex - current text of MEMORY.md.
+ * @returns the context text.
+ */
+export function runtimeContext(role: SessionRole, memoryIndex: string): string {
+  const index = memoryIndex.trim()
+  const shown = index.length > MAX_INDEX_CHARS
+    ? `${index.slice(0, MAX_INDEX_CHARS)}\n(index cut here; read MEMORY.md with project_memory_read for the rest)`
+    : index
+  const memory = `<project_memory_index>\n${shown === '' ? '(the project memory is empty)' : shown}\n</project_memory_index>`
+  if (role.role !== 'coordinator') return memory
+  const open = role.project.threads.filter(thread => !thread.resolved)
+  const threads = open.length === 0 ? '(no open threads)' : open.map(threadLine).join('\n')
+  return `${memory}\n<project_threads>\n${threads}\n</project_threads>`
+}
+
+/** First message of a thread: the brief plus where it came from. */
+export function threadBrief(project: ProjectRecord, title: string, brief: string, startedBy: ThreadRecord['startedBy']): string {
+  const origin = startedBy === 'coordinator' ? 'The project coordinator started this thread.' : 'The person started this thread from the Projects panel.'
+  return `${origin}\nProject: ${project.name}\nThread title: ${title}\n\nBrief:\n${brief}`
+}
+
+/** What the coordinator reads when a thread reports. */
+export function reportNotice(thread: ThreadRecord): string {
+  return `Thread ${thread.id} "${thread.title}" reported state ${thread.state}:\n${thread.summary}`
+}
+
+/** Sent once per turn to a thread that is about to stop without having reported. */
+export const REPORT_REMINDER = 'You are about to stop without reporting. Call project_report now with your state (review_ready, done, blocked or failed) and a short summary that leads with the outcome. If you are still working, continue instead.'
