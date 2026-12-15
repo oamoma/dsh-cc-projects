@@ -1,108 +1,141 @@
-# dsproj：在 DeepSeek harness 中实现 Claude Code 的 projects
+# dsh-projects
 
-> **dsh 插件版在 [`dsh-projects/`](dsh-projects/README.md)**：把 projects 做成了 DeepSeek Harness（`dsh`）的插件，带 Web 界面。下面是早先的独立命令行版 `dsproj`。
+把 Claude Code 的 projects 做进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的插件，带 Web 界面。
 
-`dsproj` 是一个基于 DeepSeek API 的智能体 harness，实现了 Claude Code projects 的核心机制：
+一个项目有名称、常驻指令和工作目录。你在**项目对话**里和**协调者**说话，协调者把每件事交给一个**线程**去做；线程是独立的 dsh 会话，做完后汇报状态。项目里的所有会话共用一份**记忆**和一个**共享文件夹**。
 
-| 概念 | 说明 |
-| --- | --- |
-| 项目（project） | 名称、常驻指令（相当于项目级 CLAUDE.md）、工作目录 |
-| 协调者（coordinator） | 项目主对话。快问快答自己回答，真正的工作交给线程 |
-| 线程（thread） | 每项任务一个独立会话，各自有历史、对用户可见的消息、状态；多个线程可并行 |
-| 线程状态 | `working` / `blocked` / `review_ready` / `done` / `failed` / `stopped` |
-| 会话间消息 | 协调者 ↔ 线程、线程 ↔ 线程，都是投递到对方收件箱（inbox）的事件，会唤醒对方 |
-| 项目记忆 | 所有会话共享的 markdown 文档 + `MEMORY.md` 索引，带版本号做乐观并发控制 |
-| 共享文件 | 项目级 `files/` 目录，比线程活得久，所有线程可读写 |
-| 引用用户原话 | 转交任务时可按 id 附上用户原始消息（`<cited author="user">`），区分"用户说的"和"另一个智能体说的" |
+![线程页：协调者开出的三个线程，一个待查看，两个进行中](docs/images/threads-working.png)
 
-无第三方运行时依赖（只用 Python 标准库），Python ≥ 3.10。
+## 安装
 
-## 快速开始
+需要 dsh 0.3.x（Node 24）。
 
-```bash
-pip install -e .
-export DEEPSEEK_API_KEY=sk-...   # 如果出站代理或网关会替你加上鉴权，可以不设
-
-dsproj new "我的应用" --workdir ~/code/my-app --instructions "用中文回复；提交前跑测试"
-dsproj chat 我的应用        # 进入项目主对话（交互式）
+```sh
+dsh plugin --profile web add "github:oamoma/dsh-cc-projects"
+dsh web
 ```
 
-交互命令：`/threads` 列线程，`/open <线程id>` 直接和某线程对话，`/back` 回到主对话，`/memory [路径]` 查看记忆，`/instructions` 查看常驻指令。
+仓库里已经带着构建好的 `lib/`，安装时不需要再构建。也可以先克隆，再在仓库目录里执行 `dsh plugin --profile web add .`。
 
-非交互用法：
+打开 Web 界面后，左侧栏会多出**项目**一项。
 
-```bash
-dsproj say 我的应用 "修复登录页在 Safari 上的 bug"      # 发给协调者，跑到所有会话空闲
-dsproj say 我的应用 --thread thr_xxx "顺便加个测试"      # 直接发给某线程
-dsproj threads 我的应用 --state blocked
-dsproj show 我的应用 --thread thr_xxx
-dsproj memory 我的应用 /MEMORY.md
-dsproj state 我的应用 thr_xxx stopped
+## 使用
+
+### 1. 新建项目
+
+点左侧栏的“项目”，再点“新建项目”。填名称；工作目录填本机已有的文件夹，留空会自动建一个；项目指令是每个会话都会收到的常驻要求。
+
+![新建项目表单](docs/images/new-project.png)
+
+### 2. 把事情交给协调者
+
+在“线程”页上方的输入框里写要做的事，点“发给协调者”。协调者会把每件事拆给一个线程，各线程同时开工。想跳过协调者，勾选“直接开线程”，填标题和任务说明即可。
+
+线程卡片会显示状态、进度清单、最新汇报和交付的文件。上面第一张图就是三件事交出去几分钟后的样子。
+
+### 3. 在项目对话里看结果
+
+点右上角“打开项目对话”，进入协调者的会话。这是原生的 dsh 对话，线程汇报后协调者会在这里总结结果。项目的所有会话也都列在左侧栏这个项目的工作区下面。
+
+![项目对话：协调者汇总三个线程的结果](docs/images/chat.png)
+
+### 4. 处理线程
+
+线程按“需要你处理 / 进行中 / 已设提醒 / 已完成 / 已解决”分组。每张卡片上可以：
+
+- **打开会话**：进入这个线程的原生 dsh 对话，看完整过程或处理审批。
+- **回复**：给线程补充要求或回答它的问题，它会继续干并重新汇报。
+- **重命名**：改线程标题，会话标题同步修改。
+- **稍后提醒**：先放一边，1、3 或 7 天后回到“需要你处理”。
+- **标记为已解决**：收起这个线程；以后再给它发消息会自动重新打开。
+- 点文件名下载线程交付的文件。
+
+![线程分组：一个待查看，一个已设提醒](docs/images/threads-groups.png)
+
+线程的状态含义：
+
+| 状态 | 含义 |
+|---|---|
+| 进行中 | 线程正在干活 |
+| 待查看 | 已交付，等你看 |
+| 等待你 | 线程卡住了，需要你回答 |
+| 等待审批 / 等待回答 | 会话里有一个待处理的审批或提问，点“打开会话”处理 |
+| 已完成 | 没有剩下的事 |
+| 失败 | 线程没能做成 |
+| 已停止 | 会话停了但没有汇报，回复它可以让它继续 |
+
+### 5. 共享记忆
+
+“记忆”页是项目里所有会话共用的记忆：一组 markdown 文档，`MEMORY.md` 是索引，会注入每个会话的上下文。协调者和线程会自己往里记约定和决定，你也可以在这里新建、编辑、删除。
+
+![记忆页](docs/images/memory.png)
+
+### 6. 共享文件
+
+“文件”页是项目的共享文件夹。线程交付的文件会出现在这里，你也可以上传文件给线程用。
+
+![文件页](docs/images/files.png)
+
+### 7. 指令与设置
+
+“指令与设置”页可以改项目名称和项目指令，改完对之后的每一轮对话生效。页面底部可以删除项目：会删掉它的记忆和共享文件，会话和工作目录保留。
+
+![指令与设置页](docs/images/settings.png)
+
+## 和 Claude Code projects 的对应
+
+| Claude Code projects | 本插件 |
+|---|---|
+| 项目：名称、指令、仓库 | 项目：名称、常驻指令、工作目录（同时登记为 dsh 工作区） |
+| 项目对话里的协调者 | 协调者会话，工具 `project_thread_start`、`project_thread_message`、`project_thread_list`、`project_thread_read`、`project_thread_resolve` |
+| 线程，各有状态和进度清单 | 线程会话，工具 `project_report`、`project_checklist`、`project_message_coordinator` |
+| 线程之间互发消息（仅当工作互相依赖） | 线程也能用 `project_thread_list`、`project_thread_read`、`project_thread_message` |
+| 线程标题随目标变化而改名 | `project_thread_rename`（线程改自己的，协调者改任意线程），界面里也能重命名，会话标题同步 |
+| 回复里附带交付的文件 | `project_report` 的 `files`，线程卡片上显示下载链接 |
+| 搁置线程并设提醒 | 界面里“稍后提醒”（1、3、7 天），到期后回到“需要你处理”；线程再次汇报或收到消息会取消提醒 |
+| 线程状态 working / blocked / review_ready / done / failed / stopped | 相同；`stopped` 指会话停了却没汇报，另外会显示“等待审批”“等待回答” |
+| 共享记忆（markdown 加 MEMORY.md 索引） | `project_memory_read`、`project_memory_write`，索引随上下文注入每个会话 |
+| 项目共享文件夹 | 共享文件夹，线程用 `project_file_save` 放入文件，界面里可上传、下载 |
+| 解决（resolve）线程 | 界面里“标记为已解决”，或协调者用 `project_thread_resolve`；线程再次汇报或收到消息会自动重新打开 |
+
+## 工作原理
+
+- **Host 半**（`src/index.ts`）：项目状态存在 `$DSH_HOME/projects/<id>/`（`project.json`、`memory/`、`files/`）。线程和协调者都是用 `ctx.sessionController` 创建的普通 dsh 会话，所以审批、沙箱、模型选择、会话历史全部沿用 dsh 自己的。
+- **提示词**：属于项目的会话会多出一段系统提示词（角色规则加项目指令）和一段运行时上下文（记忆索引，协调者还有线程列表）。其它会话不受影响。
+- **工具**：按角色只对项目会话可见（`AgentToolRegistry`）。
+- **汇报**：线程调用 `project_report` 后，状态记入项目，并作为一条消息送到协调者会话。线程要结束却没汇报时，会被提醒一次（`agent/turn-stopping`）。
+- **Client 半**（`src/client`）：在侧栏 `sidebar.panellist` 注册“项目”，在 `main` 槽位注册页面，通过 `/dsh-projects/api/*` 和 Host 半通信。接口只允许 owner 访问，写操作要带 `x-dsh-projects` 头。
+- 共享文件夹在工作目录之外，沙箱默认不让线程直接写，所以线程先在工作目录写好，再用 `project_file_save` 复制进去。
+
+配置项只有一个：在 profile 的 `cordis.patch.yml` 里可以改存放位置。
+
+```yaml
+- id: dsh-projects
+  name: dsh-projects
+  config:
+    root: /path/to/projects
 ```
 
-全局选项：`--model`（默认 `deepseek-v4-pro`，或环境变量 `DSPROJ_MODEL`）、`--no-thinking`、`--effort high`、`--workers 4`（最多几个会话并行）、`-v`。
-数据目录默认 `~/.dsproj`，可用 `DSPROJ_HOME` 修改；API 地址可用 `DEEPSEEK_BASE_URL` 修改。
+## 开发
 
-## 架构
-
-```
-dsproj/
-  llm.py      DeepSeek Chat Completions 客户端（OpenAI 兼容，标准库实现）
-  store.py    磁盘存储：项目、会话（meta/history/transcript/inbox）、记忆、文件锁
-  tools.py    模型可调用的工具：工作区、记忆、协调者工具、线程工具
-  prompts.py  系统提示词与 wake 格式
-  runtime.py  智能体循环 + 调度器（并行唤醒有待处理事件的会话）+ 上下文压缩
-  cli.py      命令行
+```sh
+npm install
+npm run typecheck
+npm test          # 存储和 HTTP 接口的单元测试
+npm run build     # 生成 lib/index.js 和 lib/client.js
+npm run check     # 校验 client bundle 是否符合 dsh 的加载约定
+npm run e2e       # 端到端：用真实浏览器操作一个正在运行的 dsh
 ```
 
-磁盘布局：
+端到端测试需要先启动 `dsh web --no-open`，把它打印的带 token 的地址放进 `DSH_URL`，并且本机装有 Playwright 和 Chromium。`npm run e2e -- ui en` 只跑不需要模型的部分（上传下载、记忆、设置、删除项目、英文界面）；加上 `threads` 会用真实模型开线程，会消耗 token。测试只创建名字以 “E2E” 开头的项目，跑完会删掉。
 
-```
-~/.dsproj/projects/<slug>/
-  project.json                名称、常驻指令、工作目录
-  memory/MEMORY.md  memory/…  项目记忆
-  files/                      共享文件
-  sessions/coordinator/       项目主对话
-  sessions/<thread-id>/
-    meta.json                 标题、状态、收件箱游标
-    history.jsonl             发给模型的完整历史（含 reasoning_content）
-    transcript.jsonl          用户可见的消息
-    inbox.jsonl               待唤醒事件
-```
+Client bundle 只能把 dsh Web 外壳提供的模块留作外部依赖，清单在 `scripts/platform.mjs`，来源是 deepseek-harness 的 `packages/client/web/src/platform.ts`。dsh 仍是开发者预览版，插件接口变动时以它的源码为准。
 
-### 一轮（turn）怎么跑
+## 已知限制
 
-1. 用户消息或其他会话的消息作为事件写入目标会话的 `inbox.jsonl`。
-2. 调度器找出所有有待处理事件的会话，用线程池并行执行（同一会话不会并发）。
-3. 每个会话把新事件格式化成一条 `<wake>` 用户消息；首次唤醒时附上 `MEMORY.md` 索引。
-4. 模型 → 工具 → 模型 循环，直到模型不再调用工具；最终文本写入 transcript，即用户看到的回复。
-5. 线程调用 `set_thread_state(done|blocked|review_ready|failed, summary)` 时会给协调者投递 `thread_update` 事件，协调者被唤醒后向用户汇报。
-6. 调度器循环直到整个项目空闲。
-
-### DeepSeek 相关细节
-
-- 思考模式默认开启。按 [DeepSeek 文档](https://api-docs.deepseek.com/guides/thinking_mode)，请求带 `tools` 时必须回传之前所有轮次的 `reasoning_content`，否则返回 400。所以 `history.jsonl` 原样保存模型返回的 assistant 消息（content + reasoning_content + tool_calls）并原样重发。
-- 系统提示词每个会话固定（记忆索引放在首次 wake 里而不是系统提示词里），以便命中 DeepSeek 的前缀缓存。
-- 没有设置 `DEEPSEEK_API_KEY` 时不带 `Authorization` 头直接请求，适用于由出站代理注入凭据的环境；如果没有任何一层加上凭据，API 返回的 401 会原样报出来。
-- 模型回答线程里的追问时经常不再调用 `set_thread_state`。已完成（`done` / `review_ready`）的线程被追问后如果模型没有重新设状态，会自动回到原来的完成状态，不会一直显示 `working`。
-- 历史超过阈值时压缩：在某条用户消息处切开（保证 tool_call 和 tool 结果不被拆散），旧的部分由模型总结成 `<session-summary>`。
-
-### 安全说明
-
-工具包括 `bash` 和任意路径的文件读写，没有沙箱或权限确认，请只在你信任的目录下运行。记忆路径被限制在 `memory/` 目录内。
-
-## 测试
-
-```bash
-pip install -e '.[dev]'
-pytest
-```
-
-已用真实 DeepSeek API（`deepseek-v4-pro` 和 `deepseek-flash`）跑通过完整流程。自动化测试用脚本化的假 LLM 覆盖完整流程（用户 → 协调者开线程 → 线程写文件和记忆并完成 → 协调者汇报）、reasoning_content 回传、线程间消息、错误工具调用、上下文压缩等，不需要 API key。
-
-## 尚未实现 / 后续方向
-
-- 权限模式（工具调用前让用户确认）
-- 定时唤醒、PR 订阅等外部事件源
-- Web UI（目前只有 CLI；`Runtime.on()` 事件钩子可接任意前端）
-- 流式输出
+- 协调者读不到线程的完整对话，只读汇报；要看细节请打开线程会话。
+- 线程和协调者互发消息没有频率限制，靠提示词约束。
+- 界面目前有中文和英文两种语言。
+- 删除项目只删除它的记忆和共享文件；它的会话和工作目录会保留，所以 dsh 侧栏的工作区列表里仍能看到。
+- 提醒到期后线程回到“需要你处理”，不会另外弹通知。
+- 只支持 Web 组合（`dsh web`），`headless` 等没有会话控制器的 profile 用不了。
