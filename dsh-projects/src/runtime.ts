@@ -142,10 +142,20 @@ export class ProjectRuntime {
   async messageThread(projectId: string, threadId: string, text: string, sender: Sender): Promise<string> {
     const thread = this.store.thread(projectId, threadId)
     if (text.trim() === '') throw new ProjectError('invalid', 'the message is empty')
+    let prefix = ''
+    if (sender.kind === 'agent') {
+      if (sender.agent.id === thread.sessionId) throw new ProjectError('invalid', 'a thread cannot message itself')
+      const from = this.store.roleOf(sender.agent.id)
+      prefix = from?.role === 'thread'
+        ? `Thread ${from.thread.id} "${from.thread.title}" of this project sent a message:\n`
+        : 'The project coordinator sent a message:\n'
+    }
     const agent = await this.agentOf(thread.sessionId)
-    const prefix = sender.kind === 'agent' ? 'The project coordinator sent a message:\n' : ''
     const id = await this.deliver(agent, `${prefix}${text}`, sender, 'steer')
     if (thread.state !== 'working') this.store.setState(projectId, threadId, 'working')
+    // New work for a thread that was put away brings it back into view.
+    if (thread.resolved) this.store.setResolved(projectId, threadId, false)
+    if (thread.remindAt !== undefined) this.store.setReminder(projectId, threadId, undefined)
     return id
   }
 
@@ -164,7 +174,7 @@ export class ProjectRuntime {
    * Record a thread's report and tell the coordinator, when the project has one.
    * @param agent - the reporting thread's agent.
    */
-  async report(projectId: string, threadId: string, report: { state: ThreadState; summary: string }, agent: Agent): Promise<ThreadRecord> {
+  async report(projectId: string, threadId: string, report: { state: ThreadState; summary: string; files?: readonly string[] }, agent: Agent): Promise<ThreadRecord> {
     if (report.summary.trim() === '') throw new ProjectError('invalid', 'a report needs a summary')
     const thread = this.store.report(projectId, threadId, report)
     this.reported.add(thread.sessionId)
@@ -178,6 +188,22 @@ export class ProjectRuntime {
         this.ctx.logger.warn(`dsh-projects: coordinator of "${projectId}" did not receive the report of ${threadId}: ${String(error)}`)
       }
     }
+    return thread
+  }
+
+  /**
+   * Rename a thread and the Session that runs it.
+   * @returns the stored thread.
+   */
+  async renameThread(projectId: string, threadId: string, title: string): Promise<ThreadRecord> {
+    const thread = this.store.renameThread(projectId, threadId, title)
+    try {
+      const agent = await this.agentOf(thread.sessionId)
+      this.ctx.get('sessionTitle')?.rename(agent.session, thread.title)
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`dsh-projects: session of ${threadId} was not renamed: ${String(error)}`)
+    }
+    this.ctx.emit('dsh-projects/roles-changed')
     return thread
   }
 

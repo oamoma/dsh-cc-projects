@@ -26,6 +26,8 @@ export interface ThreadReport {
   readonly at: number
   readonly state: ThreadState
   readonly summary: string
+  /** Shared-folder paths the report delivered. */
+  readonly files?: readonly string[]
 }
 
 export interface ThreadRecord {
@@ -44,6 +46,10 @@ export interface ThreadRecord {
   readonly reports: readonly ThreadReport[]
   /** Resolved threads are hidden from the default list; any later report reopens them. */
   readonly resolved: boolean
+  /** Shared-folder paths the latest report delivered. */
+  readonly files?: readonly string[]
+  /** Set aside until this time: the thread leaves the lists that ask for attention and returns when it passes. */
+  readonly remindAt?: number
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -314,12 +320,30 @@ export class ProjectStore {
   }
 
   /** Record what a thread said about its own state; a report reopens a resolved thread. */
-  report(projectId: string, threadId: string, report: { state: ThreadState; summary: string }): ThreadRecord {
+  report(projectId: string, threadId: string, report: { state: ThreadState; summary: string; files?: readonly string[] }): ThreadRecord {
     const summary = report.summary.trim()
+    const files = [...new Set((report.files ?? []).map((path) => {
+      const target = safeJoin(this.filesDir(projectId), path)
+      if (statSync(target.absolute, { throwIfNoEntry: false })?.isFile() !== true) {
+        throw new ProjectError('not_found', `"${path}" is not in the shared folder; copy it there with project_file_save first`)
+      }
+      return target.relative
+    }))]
     return this.patchThread(projectId, threadId, thread => ({
-      ...thread, state: report.state, summary, resolved: false,
-      reports: [...thread.reports, { at: Date.now(), state: report.state, summary }].slice(-MAX_REPORTS),
+      ...thread, state: report.state, summary, files, resolved: false, remindAt: undefined,
+      reports: [...thread.reports, { at: Date.now(), state: report.state, summary, ...(files.length > 0 ? { files } : {}) }].slice(-MAX_REPORTS),
     }))
+  }
+
+  /**
+   * Set a thread aside until a time, or cancel that.
+   * @param remindAt - epoch milliseconds in the future, or undefined to cancel.
+   */
+  setReminder(projectId: string, threadId: string, remindAt: number | undefined): ThreadRecord {
+    if (remindAt !== undefined && !(Number.isFinite(remindAt) && remindAt > Date.now())) {
+      throw new ProjectError('invalid', 'a reminder must be in the future')
+    }
+    return this.patchThread(projectId, threadId, thread => ({ ...thread, remindAt }))
   }
 
   setState(projectId: string, threadId: string, state: ThreadState): ThreadRecord {

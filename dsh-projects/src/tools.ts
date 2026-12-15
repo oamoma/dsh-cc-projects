@@ -8,8 +8,9 @@ import type { ProjectRuntime } from './runtime.ts'
 import { CHECK_STATES, ProjectError, THREAD_STATES, type ProjectStore, type SessionRole, type ThreadRecord } from './store.ts'
 
 const SHARED_TOOLS = ['project_memory_read', 'project_memory_write', 'project_file_save'] as const
-const COORDINATOR_TOOLS = ['project_thread_start', 'project_thread_message', 'project_thread_list', ...SHARED_TOOLS] as const
-const THREAD_TOOLS = ['project_report', 'project_checklist', 'project_message_coordinator', ...SHARED_TOOLS] as const
+const BOTH_ROLES = ['project_thread_message', 'project_thread_list', 'project_thread_read', 'project_thread_rename', ...SHARED_TOOLS] as const
+const COORDINATOR_TOOLS = ['project_thread_start', 'project_thread_resolve', ...BOTH_ROLES] as const
+const THREAD_TOOLS = ['project_report', 'project_checklist', 'project_message_coordinator', ...BOTH_ROLES] as const
 
 /** States a thread may report; `working` is what a thread is while it runs, so it is not reported. */
 const REPORT_STATES = THREAD_STATES.filter(state => state !== 'working')
@@ -24,6 +25,7 @@ function threadView(thread: ThreadRecord, running: boolean) {
     running,
     resolved: thread.resolved,
     summary: thread.summary,
+    files: [...(thread.files ?? [])],
     checklist: thread.checklist.map(item => `[${item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '~' : ' '}] ${item.content}`),
     session_id: thread.sessionId,
   }
@@ -75,7 +77,7 @@ export function registerTools(ctx: Context, store: ProjectStore, runtime: Projec
   ctx.effect(() => tools.register(defineTool({
     name: 'project_thread_message',
     host: 'independent',
-    description: 'Send a message to an existing thread of this project, to add follow-up work, answer its question or redirect it. A running thread reads it at its next step; an idle thread starts working again. Does not wait for a reply.',
+    description: 'Send a message to an existing thread of this project, to add follow-up work, answer its question or redirect it. From a thread, use it only when your work and that thread\'s work depend on each other. A running thread reads it at its next step; an idle thread starts working again, and a resolved one is reopened. Does not wait for a reply.',
     parameters: {
       thread_id: { type: 'string', required: true, description: 'Thread handle such as "t2", from project_thread_list.' },
       message: { type: 'string', required: true, description: 'The message, self-contained.' },
@@ -105,12 +107,71 @@ export function registerTools(ctx: Context, store: ProjectStore, runtime: Projec
   })), 'dsh-projects.project_thread_list')
 
   ctx.effect(() => tools.register(defineTool({
+    name: 'project_thread_read',
+    host: 'independent',
+    description: 'Read one thread of this project: its brief, state, checklist and every report it has made, oldest first.',
+    parameters: {
+      thread_id: { type: 'string', required: true, description: 'Thread handle such as "t2", from project_thread_list.' },
+    },
+    output: json,
+    execute: (args, exec) => guarded(() => {
+      const role = roleOf(exec.agent, 'project_thread_read')
+      const thread = store.thread(role.project.id, args.thread_id)
+      return {
+        ...threadView(thread, runtime.isRunning(thread.sessionId)),
+        brief: thread.brief,
+        started_by: thread.startedBy,
+        reports: thread.reports.map(report => ({ at: new Date(report.at).toISOString(), state: report.state, summary: report.summary, files: [...(report.files ?? [])] })),
+      }
+    }),
+  })), 'dsh-projects.project_thread_read')
+
+  ctx.effect(() => tools.register(defineTool({
+    name: 'project_thread_rename',
+    host: 'independent',
+    description: 'Set a thread\'s title, the name the person sees in the project\'s thread list. Rename when the goal changed or narrowed and the title no longer says what the thread is working on. A thread renames itself; the coordinator names the thread.',
+    parameters: {
+      title: { type: 'string', required: true, description: 'Three to six words naming the goal, verb first.' },
+      thread_id: { type: 'string', description: 'Thread handle such as "t2". Required for the coordinator; a thread leaves it out.' },
+    },
+    output: json,
+    execute: (args, exec) => guarded(async () => {
+      const role = roleOf(exec.agent, 'project_thread_rename')
+      if (role.role === 'thread' && args.thread_id !== undefined && args.thread_id !== role.thread.id) {
+        throw new ToolArgsError(['a thread can only rename itself'])
+      }
+      const threadId = role.role === 'thread' ? role.thread.id : args.thread_id
+      if (threadId === undefined) throw new ToolArgsError(['thread_id is required'])
+      const thread = await runtime.renameThread(role.project.id, threadId, args.title)
+      return { thread_id: thread.id, title: thread.title }
+    }),
+  })), 'dsh-projects.project_thread_rename')
+
+  ctx.effect(() => tools.register(defineTool({
+    name: 'project_thread_resolve',
+    host: 'independent',
+    description: 'Resolve a thread, or reopen it. A resolved thread is hidden from the person\'s list. Resolve only when nothing is left for the thread or the person to do; a thread waiting on a review or an answer stays open.',
+    parameters: {
+      thread_id: { type: 'string', required: true, description: 'Thread handle such as "t2", from project_thread_list.' },
+      resolved: { type: 'boolean', required: true, description: 'true resolves, false reopens.' },
+    },
+    output: json,
+    execute: (args, exec) => guarded(() => {
+      const role = roleOf(exec.agent, 'project_thread_resolve')
+      if (role.role !== 'coordinator') throw new ToolContextUnavailableError('project_thread_resolve is only available to the coordinator')
+      const thread = store.setResolved(role.project.id, args.thread_id, args.resolved)
+      return { thread_id: thread.id, resolved: thread.resolved }
+    }),
+  })), 'dsh-projects.project_thread_resolve')
+
+  ctx.effect(() => tools.register(defineTool({
     name: 'project_report',
     host: 'independent',
     description: 'Report this thread\'s state and a short summary to the project. Call it once before you stop. The coordinator and the person read this report instead of the whole session, so lead with the outcome and name any file you delivered.',
     parameters: {
       state: { type: 'string', required: true, enum: [...REPORT_STATES], description: 'review_ready (delivered, waiting for review) | done (nothing left) | blocked (need an answer) | failed (could not do it).' },
       summary: { type: 'string', required: true, description: 'One to four sentences. For blocked, say exactly what you need and from whom.' },
+      files: { type: 'array', items: { type: 'string' }, description: 'Paths in the shared folder of the files this report delivers, as project_file_save returned them. The person gets a download link for each.' },
     },
     output: json,
     presentCall: args => ({ card: 'generic', kind: 'other', title: 'Report to project', rawInput: args.state, content: text(args.summary) }),

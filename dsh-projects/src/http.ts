@@ -10,6 +10,7 @@ export const INTENT_HEADER = 'x-dsh-projects'
 export const MAX_UPLOAD_BYTES = MAX_SHARED_FILE_BYTES
 /** A thread that is neither running nor reported for this long is shown as stopped. */
 const STOPPED_AFTER_MS = 5000
+const MAX_REMIND_DAYS = 30
 
 /** The session operations the API needs; the runtime implements them, tests fake them. */
 export interface SessionActivity {
@@ -22,6 +23,7 @@ export interface ApiRuntime {
   activity(sessionId: string): Promise<SessionActivity>
   ensureCoordinator(projectId: string, title?: string): Promise<string>
   startThread(projectId: string, input: { title: string; brief: string }, sender: { kind: 'user' }): Promise<ThreadRecord>
+  renameThread(projectId: string, threadId: string, title: string): Promise<ThreadRecord>
   messageThread(projectId: string, threadId: string, text: string, sender: { kind: 'user' }): Promise<string>
   messageCoordinator(projectId: string, text: string, sender: { kind: 'user' }, prefix?: string, title?: string): Promise<{ messageId: string; sessionId: string }>
 }
@@ -50,7 +52,7 @@ async function projectView(store: ProjectStore, runtime: ApiRuntime, project: Pr
       const activity = await runtime.activity(thread.sessionId)
       // `working` is a claim only a running session can back; one that went quiet without reporting has stopped.
       const stopped = thread.state === 'working' && !activity.running && now - thread.updatedAt > STOPPED_AFTER_MS
-      return { ...thread, ...activity, state: stopped ? 'stopped' as const : thread.state }
+      return { ...thread, ...activity, state: stopped ? 'stopped' as const : thread.state, snoozed: thread.remindAt !== undefined && thread.remindAt > now }
     })),
   }
 }
@@ -99,7 +101,7 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
       const mark = (entry: SessionActivity, state = ''): string => `${entry.running ? 'r' : ''}${entry.waiting ?? ''}${state}`
       const live = projects.flatMap(project => [
         ...(project.coordinator === null ? [] : [mark(project.coordinator)]),
-        ...project.threads.map(thread => mark(thread, thread.state)),
+        ...project.threads.map(thread => mark(thread, `${thread.state}${thread.snoozed ? 'z' : ''}`)),
       ]).join(',')
       const revision = `${store.revision}:${live}`
       if (known === revision) return json(200, { revision, unchanged: true })
@@ -148,8 +150,15 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
         return json(201, { thread })
       }
       const title = stringField(input, 'title')
-      if (title !== undefined) store.renameThread(projectId, threadId, title)
+      if (title !== undefined) await runtime.renameThread(projectId, threadId, title)
       if (typeof input.resolved === 'boolean') store.setResolved(projectId, threadId, input.resolved)
+      if (input.remindDays !== undefined) {
+        const days = input.remindDays
+        if (typeof days !== 'number' || !Number.isFinite(days) || days < 0 || days > MAX_REMIND_DAYS) {
+          throw new ProjectError('invalid', `"remindDays" must be a number from 0 to ${MAX_REMIND_DAYS}; 0 cancels the reminder`)
+        }
+        store.setReminder(projectId, threadId, days === 0 ? undefined : Date.now() + days * 86_400_000)
+      }
       const message = stringField(input, 'message')
       if (message !== undefined && message.trim() !== '') await runtime.messageThread(projectId, threadId, message, { kind: 'user' })
       return json(200, { thread: store.thread(projectId, threadId) })
@@ -182,7 +191,8 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
           status: 200,
           headers: {
             'content-type': 'application/octet-stream',
-            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+            // An ASCII fallback first, then the real name: some clients ignore one form or the other.
+            'content-disposition': `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`,
             'x-content-type-options': 'nosniff',
             'cache-control': 'no-store',
           },

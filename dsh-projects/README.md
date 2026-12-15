@@ -7,12 +7,16 @@
 | Claude Code projects | 本插件 |
 |---|---|
 | 项目：名称、指令、仓库 | 项目：名称、常驻指令、工作目录（同时登记为 dsh 工作区） |
-| 项目对话里的协调者 | 协调者会话，工具 `project_thread_start`、`project_thread_message`、`project_thread_list` |
+| 项目对话里的协调者 | 协调者会话，工具 `project_thread_start`、`project_thread_message`、`project_thread_list`、`project_thread_read`、`project_thread_resolve` |
 | 线程，各有状态和进度清单 | 线程会话，工具 `project_report`、`project_checklist`、`project_message_coordinator` |
+| 线程之间互发消息（仅当工作互相依赖） | 线程也能用 `project_thread_list`、`project_thread_read`、`project_thread_message` |
+| 线程标题随目标变化而改名 | `project_thread_rename`（线程改自己的，协调者改任意线程），界面里也能重命名，会话标题同步 |
+| 回复里附带交付的文件 | `project_report` 的 `files`，线程卡片上显示下载链接 |
+| 搁置线程并设提醒 | 界面里“稍后提醒”（1、3、7 天），到期后回到“需要你处理”；线程再次汇报或收到消息会取消提醒 |
 | 线程状态 working / blocked / review_ready / done / failed / stopped | 相同；`stopped` 指会话停了却没汇报，另外会显示“等待审批”“等待回答” |
 | 共享记忆（markdown 加 MEMORY.md 索引） | `project_memory_read`、`project_memory_write`，索引随上下文注入每个会话 |
 | 项目共享文件夹 | 共享文件夹，线程用 `project_file_save` 放入文件，界面里可上传、下载 |
-| 解决（resolve）线程 | 界面里“标记为已解决”，线程再次汇报会自动重新打开 |
+| 解决（resolve）线程 | 界面里“标记为已解决”，或协调者用 `project_thread_resolve`；线程再次汇报或收到消息会自动重新打开 |
 
 ## 安装
 
@@ -31,7 +35,7 @@ dsh web
 
 1. 在“项目”面板里新建项目，填名称，可选填工作目录（本机已有的文件夹）和项目指令。工作目录留空时会自动建一个。
 2. 点“打开项目对话”和协调者说话，或者直接在面板上方的输入框里发消息。也可以勾选“直接开线程”跳过协调者。
-3. “线程”页按“需要你处理 / 进行中 / 已完成 / 已解决”分组，显示每个线程的状态、最新汇报和进度清单。点“打开会话”进入该线程的原生 dsh 对话，点“回复”给它补充要求。
+3. “线程”页按“需要你处理 / 进行中 / 已设提醒 / 已完成 / 已解决”分组，显示每个线程的状态、最新汇报、交付的文件和进度清单。点“打开会话”进入该线程的原生 dsh 对话，点“回复”给它补充要求，“稍后提醒”把它先放一边。
 4. “记忆”页查看和编辑共享记忆，“文件”页管理共享文件夹，“指令与设置”页改名称和项目指令。
 
 ## 工作原理
@@ -60,7 +64,10 @@ npm run typecheck
 npm test          # 存储和 HTTP 接口的单元测试
 npm run build     # 生成 lib/index.js 和 lib/client.js
 npm run check     # 校验 client bundle 是否符合 dsh 的加载约定
+npm run e2e       # 端到端：用真实浏览器操作一个正在运行的 dsh
 ```
+
+端到端测试需要先启动 `dsh web --no-open`，把它打印的带 token 的地址放进 `DSH_URL`，并且本机装有 Playwright 和 Chromium。`npm run e2e -- ui en` 只跑不需要模型的部分（上传下载、记忆、设置、删除项目、英文界面）；加上 `threads` 会用真实模型开线程，会消耗 token。测试只创建名字以 “E2E” 开头的项目，跑完会删掉。
 
 Client bundle 只能把 dsh Web 外壳提供的模块留作外部依赖，清单在 `scripts/platform.mjs`，来源是 deepseek-harness 的 `packages/client/web/src/platform.ts`。dsh 仍是开发者预览版，插件接口变动时以它的源码为准。
 
@@ -69,4 +76,6 @@ Client bundle 只能把 dsh Web 外壳提供的模块留作外部依赖，清单
 - 协调者读不到线程的完整对话，只读汇报；要看细节请打开线程会话。
 - 线程和协调者互发消息没有频率限制，靠提示词约束。
 - 界面目前有中文和英文两种语言。
+- 删除项目只删除它的记忆和共享文件；它的会话和工作目录会保留，所以 dsh 侧栏的工作区列表里仍能看到。
+- 提醒到期后线程回到“需要你处理”，不会另外弹通知。
 - 只支持 Web 组合（`dsh web`），`headless` 等没有会话控制器的 profile 用不了。
