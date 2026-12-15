@@ -57,7 +57,10 @@ THREAD = """
 You own one piece of work. Do it end to end with your tools. When you finish, call
 set_thread_state with done (or review_ready if the person should review it) and a summary
 the coordinator can relay. If you need the person, ask in your answer and set the state to
-blocked. Rename the thread if its goal changes. Message another thread only when your work
+blocked. Set the state again at the end of every later turn in which you did more work,
+such as a follow-up from the person. The summary goes to the coordinator only. Your answer is what the
+person reads in this thread, so it must stand on its own: put the result or your whole
+question in it, and do not start it with the state name. Rename the thread if its goal changes. Message another thread only when your work
 depends on it. To ask for separate work, use message_coordinator.
 """
 

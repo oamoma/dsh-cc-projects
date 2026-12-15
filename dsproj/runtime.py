@@ -63,8 +63,7 @@ class Runtime:
     def send_user_message(self, session: Session, text: str, author: str = "user") -> dict:
         entry = session.post("user", text, name=author)
         session.deliver("user", text, sender=author, message_id=entry["id"])
-        if session.state in ("done", "failed", "stopped", "blocked", "review_ready"):
-            session.update_meta(state="working")
+        session.reopen()
         return entry
 
     # dispatcher ------------------------------------------------------------------
@@ -151,6 +150,12 @@ class Runtime:
             reply = f"(stopped after {self.max_steps} steps without a final answer)"
             session.update_meta(state="blocked")
 
+        # Models often answer a follow-up without setting the state again. A thread that
+        # had finished goes back to that state, so that it does not look busy forever.
+        meta = session.meta()
+        if (not session.is_coordinator and not ctx.state_set and meta.get("state") == "working"
+                and meta.get("settled") and not session.has_pending()):
+            session.update_meta(state=meta["settled"])
         if reply.strip():
             entry = session.post("assistant", reply)
             self._emit("reply", session, entry)

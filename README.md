@@ -19,7 +19,7 @@
 
 ```bash
 pip install -e .
-export DEEPSEEK_API_KEY=sk-...
+export DEEPSEEK_API_KEY=sk-...   # 如果出站代理或网关会替你加上鉴权，可以不设
 
 dsproj new "我的应用" --workdir ~/code/my-app --instructions "用中文回复；提交前跑测试"
 dsproj chat 我的应用        # 进入项目主对话（交互式）
@@ -81,6 +81,8 @@ dsproj/
 
 - 思考模式默认开启。按 [DeepSeek 文档](https://api-docs.deepseek.com/guides/thinking_mode)，请求带 `tools` 时必须回传之前所有轮次的 `reasoning_content`，否则返回 400。所以 `history.jsonl` 原样保存模型返回的 assistant 消息（content + reasoning_content + tool_calls）并原样重发。
 - 系统提示词每个会话固定（记忆索引放在首次 wake 里而不是系统提示词里），以便命中 DeepSeek 的前缀缓存。
+- 没有设置 `DEEPSEEK_API_KEY` 时不带 `Authorization` 头直接请求，适用于由出站代理注入凭据的环境；如果没有任何一层加上凭据，API 返回的 401 会原样报出来。
+- 模型回答线程里的追问时经常不再调用 `set_thread_state`。已完成（`done` / `review_ready`）的线程被追问后如果模型没有重新设状态，会自动回到原来的完成状态，不会一直显示 `working`。
 - 历史超过阈值时压缩：在某条用户消息处切开（保证 tool_call 和 tool 结果不被拆散），旧的部分由模型总结成 `<session-summary>`。
 
 ### 安全说明
@@ -94,7 +96,7 @@ pip install -e '.[dev]'
 pytest
 ```
 
-测试用脚本化的假 LLM 覆盖完整流程（用户 → 协调者开线程 → 线程写文件和记忆并完成 → 协调者汇报）、reasoning_content 回传、线程间消息、错误工具调用、上下文压缩等，不需要 API key。
+已用真实 DeepSeek API（`deepseek-v4-pro` 和 `deepseek-flash`）跑通过完整流程。自动化测试用脚本化的假 LLM 覆盖完整流程（用户 → 协调者开线程 → 线程写文件和记忆并完成 → 协调者汇报）、reasoning_content 回传、线程间消息、错误工具调用、上下文压缩等，不需要 API key。
 
 ## 尚未实现 / 后续方向
 
