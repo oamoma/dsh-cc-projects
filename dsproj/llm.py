@@ -59,8 +59,6 @@ class DeepSeekClient:
         self.base_url = os.environ.get("DEEPSEEK_BASE_URL", self.base_url).rstrip("/")
 
     def complete(self, messages: list[dict], tools: list[dict] | None = None) -> Completion:
-        if not self.api_key:
-            raise LLMError("DEEPSEEK_API_KEY is not set")
         body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -83,14 +81,13 @@ class DeepSeekClient:
         return Completion(out, data.get("usage") or {}, choice.get("finish_reason"))
 
     def _post(self, path: str, body: dict) -> dict:
+        # No key is fine when something on the way (an egress proxy, a gateway) adds the
+        # credential; if nothing does, the API answers 401 and we explain it below.
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(
-            self.base_url + path,
-            data=json.dumps(body).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            method="POST",
+            self.base_url + path, data=json.dumps(body).encode(), headers=headers, method="POST"
         )
         delay = 2.0
         for attempt in range(self.max_retries + 1):
@@ -103,7 +100,10 @@ class DeepSeekClient:
                     time.sleep(delay)
                     delay *= 2
                     continue
-                raise LLMError(f"DeepSeek API {e.code}: {detail}") from e
+                hint = ""
+                if e.code == 401 and not self.api_key:
+                    hint = " (DEEPSEEK_API_KEY is not set and no proxy added a credential)"
+                raise LLMError(f"DeepSeek API {e.code}: {detail}{hint}") from e
             except urllib.error.URLError as e:
                 if attempt < self.max_retries:
                     time.sleep(delay)

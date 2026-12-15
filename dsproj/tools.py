@@ -28,6 +28,7 @@ class ToolContext:
     project: "Project"
     session: "Session"
     runtime: "Runtime"
+    state_set: bool = False  # the model called set_thread_state in this turn
 
 
 @dataclass
@@ -230,7 +231,7 @@ def message_thread(ctx: ToolContext, thread_id: str, text: str,
     if t.id == ctx.session.id:
         return "error: cannot message yourself"
     if t.state in ("done", "failed", "stopped"):
-        t.update_meta(state="working")
+        t.reopen()
     t.deliver("relay", text, sender=ctx.session.id, cited=_cite(ctx, cite_user_messages))
     return f"delivered to {thread_id}"
 
@@ -245,7 +246,8 @@ def message_coordinator(ctx: ToolContext, text: str,
 def set_thread_state(ctx: ToolContext, state: str, summary: str = "") -> str:
     if state not in THREAD_STATES:
         return f"error: state must be one of {THREAD_STATES}"
-    ctx.session.update_meta(state=state)
+    ctx.session.update_meta(state=state, settled=state if state in ("done", "review_ready") else None)
+    ctx.state_set = True
     if state in ("done", "blocked", "review_ready", "failed"):
         ctx.project.coordinator.deliver(
             "thread_update", summary or f"thread is now {state}", sender=ctx.session.id,

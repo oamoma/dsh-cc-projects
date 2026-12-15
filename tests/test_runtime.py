@@ -95,6 +95,38 @@ def test_user_can_message_thread_directly_and_reopen(project):
     assert t.state == "working"
     rt.run_until_idle()
     assert t.transcript()[-1]["text"] == "sure"
+    # the model answered without setting a state: the thread goes back to done
+    assert t.state == "done"
+
+
+def test_reopened_thread_keeps_state_the_model_set(project):
+    t = project.create_thread("Thing")
+    t.update_meta(state="done")
+    llm = ScriptedLLM([{"tool_calls": [call("set_thread_state", state="blocked", summary="need input")]},
+                       {"content": "which one?"}])
+    rt = Runtime(project, llm)
+    rt.send_user_message(t, "one more change")
+    rt.run_turn(t)
+    assert t.state == "blocked"
+
+
+def test_client_sends_no_auth_header_without_key(monkeypatch):
+    import io
+    import json as _json
+    import urllib.request
+    from dsproj.llm import DeepSeekClient
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["headers"] = dict(req.header_items())
+        body = {"choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]}
+        return io.BytesIO(_json.dumps(body).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    comp = DeepSeekClient().complete([{"role": "user", "content": "hi"}])
+    assert comp.content == "hi" and "Authorization" not in seen["headers"]
 
 
 def test_thread_to_thread_message(project):

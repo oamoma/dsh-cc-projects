@@ -250,6 +250,15 @@ class Session:
             atomic_write(self.dir / "meta.json", json.dumps(m, ensure_ascii=False, indent=2))
             return m
 
+    def reopen(self) -> None:
+        """Back to working because new input arrived. Remembers a finished state, so the
+        runtime can return to it when the model answers without setting a state."""
+        prev = self.state
+        if prev in ("done", "review_ready"):
+            self.update_meta(state="working", settled=prev)
+        elif prev != "working":
+            self.update_meta(state="working", settled=None)
+
     @property
     def title(self) -> str:
         return self.meta().get("title", self.id)
