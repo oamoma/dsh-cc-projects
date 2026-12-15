@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsproj"
+version = "0.1.0"
+description = "Claude Code style projects (coordinator, threads, shared memory and files) on DeepSeek"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+dsproj = "dsproj.cli:main"
+
+[tool.setuptools]
+packages = ["dsproj"]
