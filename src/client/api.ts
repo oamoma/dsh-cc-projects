@@ -17,6 +17,10 @@ export interface ThreadView {
   /** Shared-folder paths the latest report delivered. */
   readonly files?: readonly string[]
   readonly remindAt?: number
+  /** With isolation: the thread's branch, and whether it holds work the project's branch lacks. */
+  readonly branch?: string
+  readonly unmerged: boolean
+  readonly merged: boolean
   /** Set aside: the reminder time has not passed yet. */
   readonly snoozed: boolean
   readonly running: boolean
@@ -31,6 +35,10 @@ export interface ProjectView {
   readonly instructions: string
   readonly cwd: string
   readonly sharedDir: string
+  /** New threads get their own git branch and directory. */
+  readonly isolation: boolean
+  /** Whether the working directory is a git repository that threads can branch from. */
+  readonly canIsolate: boolean
   readonly coordinator: { readonly sessionId: string; readonly running: boolean; readonly waiting: Waiting } | null
   readonly threads: readonly ThreadView[]
 }
@@ -67,15 +75,15 @@ export const api = {
     call<{ revision: string; unchanged?: true; projects?: ProjectView[] }>('GET', `/state${revision === undefined ? '' : `?revision=${encodeURIComponent(revision)}`}`),
   createProject: (input: { name: string; cwd?: string; instructions?: string }) =>
     call<{ project: ProjectView }>('POST', '/projects', input),
-  updateProject: (id: string, patch: { name?: string; instructions?: string }) =>
+  updateProject: (id: string, patch: { name?: string; instructions?: string; isolation?: boolean }) =>
     call<{ project: ProjectView }>('POST', project(id), patch),
   deleteProject: (id: string) => call<unknown>('DELETE', project(id)),
   coordinator: (id: string, title: string, message?: string) =>
     call<{ sessionId: string }>('POST', `${project(id)}/coordinator`, message === undefined ? { title } : { title, message }),
   startThread: (id: string, input: { title: string; brief: string }) =>
     call<{ thread: ThreadView }>('POST', `${project(id)}/threads`, input),
-  updateThread: (id: string, threadId: string, patch: { title?: string; resolved?: boolean; message?: string; remindDays?: number; stop?: true }) =>
-    call<unknown>('POST', `${project(id)}/threads/${encodeURIComponent(threadId)}`, patch),
+  updateThread: (id: string, threadId: string, patch: { title?: string; resolved?: boolean; message?: string; remindDays?: number; stop?: true; merge?: true }) =>
+    call<{ conflict?: string }>('POST', `${project(id)}/threads/${encodeURIComponent(threadId)}`, patch),
   memoryList: (id: string) => call<{ documents: FileEntry[] }>('GET', `${project(id)}/memory`),
   memoryRead: (id: string, path: string) => call<{ content: string }>('GET', `${project(id)}/memory/doc${query(path)}`),
   memoryWrite: (id: string, path: string, content: string) => call<unknown>('PUT', `${project(id)}/memory/doc${query(path)}`, { content }),

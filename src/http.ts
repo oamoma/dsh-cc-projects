@@ -2,6 +2,7 @@
  * The Projects panel's HTTP API. Fetch-style and free of dsh imports: the plugin entry mounts `handle`
  * on the Host web server behind its authentication, and tests call it directly.
  */
+import { canIsolate, initRepository } from './git.ts'
 import { MAX_SHARED_FILE_BYTES, ProjectError, type ProjectRecord, type ProjectStore, type ThreadRecord } from './store.ts'
 
 export const API_PREFIX = '/dsh-projects/api'
@@ -25,9 +26,20 @@ export interface ApiRuntime {
   startThread(projectId: string, input: { title: string; brief: string }, sender: { kind: 'user' }): Promise<ThreadRecord>
   renameThread(projectId: string, threadId: string, title: string): Promise<ThreadRecord>
   stopSession(sessionId: string): boolean
-  stopProject(projectId: string): number
+  retireProject(projectId: string): Promise<number>
+  mergeThread(projectId: string, threadId: string): { readonly thread: ThreadRecord; readonly into: string; readonly commits: number }
   messageThread(projectId: string, threadId: string, text: string, sender: { kind: 'user' }): Promise<string>
   messageCoordinator(projectId: string, text: string, sender: { kind: 'user' }, prefix?: string, title?: string): Promise<{ messageId: string; sessionId: string }>
+}
+
+/** The panel polls every two seconds; asking git that often for a fact that rarely changes is wasteful. */
+const isolatableCache = new Map<string, { at: number; value: boolean }>()
+function isolatable(cwd: string): boolean {
+  const cached = isolatableCache.get(cwd)
+  if (cached !== undefined && Date.now() - cached.at < 30_000) return cached.value
+  const value = canIsolate(cwd)
+  isolatableCache.set(cwd, { at: Date.now(), value })
+  return value
 }
 
 const json = (status: number, body: unknown): Response => new Response(JSON.stringify(body), {
@@ -45,6 +57,8 @@ async function projectView(store: ProjectStore, runtime: ApiRuntime, project: Pr
     instructions: project.instructions,
     cwd: project.cwd,
     sharedDir: store.filesDir(project.id),
+    isolation: project.isolation === true,
+    canIsolate: isolatable(project.cwd),
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
     coordinator: project.coordinatorSessionId === undefined
@@ -54,7 +68,12 @@ async function projectView(store: ProjectStore, runtime: ApiRuntime, project: Pr
       const activity = await runtime.activity(thread.sessionId)
       // `working` is a claim only a running session can back; one that went quiet without reporting has stopped.
       const stopped = thread.state === 'working' && !activity.running && now - thread.updatedAt > STOPPED_AFTER_MS
-      return { ...thread, ...activity, state: stopped ? 'stopped' as const : thread.state, snoozed: thread.remindAt !== undefined && thread.remindAt > now }
+      return {
+        ...thread, ...activity, state: stopped ? 'stopped' as const : thread.state, snoozed: thread.remindAt !== undefined && thread.remindAt > now,
+        // Work on the thread's branch that the project's branch does not have yet.
+        unmerged: thread.branch !== undefined && thread.head !== thread.base && thread.head !== thread.mergedHead,
+        merged: thread.branch !== undefined && thread.head !== thread.base && thread.head === thread.mergedHead,
+      }
     })),
   }
 }
@@ -115,7 +134,13 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
       const input = await body(request)
       const name = stringField(input, 'name')
       if (name === undefined) throw new ProjectError('invalid', 'a project needs a name')
-      const project = store.create({ name, cwd: stringField(input, 'cwd'), instructions: stringField(input, 'instructions') })
+      let project = store.create({ name, cwd: stringField(input, 'cwd'), instructions: stringField(input, 'instructions') })
+      // A folder made for the project becomes a repository, so each thread can work on a branch of its own.
+      // A folder the person pointed at is isolated only when it already is a repository with a commit.
+      if (store.ownsWorkspace(project.id) && !canIsolate(project.cwd)) {
+        try { initRepository(project.cwd) } catch { /* no git on this machine: threads share the folder */ }
+      }
+      if (canIsolate(project.cwd)) project = store.update(project.id, { isolation: true })
       return json(201, { project: await projectView(store, runtime, project) })
     }
     const projectId = parts[1]!
@@ -123,13 +148,17 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
     if (section === undefined) {
       if (method === 'DELETE') {
         // A deleted project's sessions lose their role and tools, so work in flight is stopped first.
-        const stopped = runtime.stopProject(projectId)
+        const stopped = await runtime.retireProject(projectId)
         store.remove(projectId)
         return json(200, { deleted: true, stopped })
       }
       if (method !== 'POST') return failure(405, 'method_not_allowed', 'use POST or DELETE')
       const input = await body(request)
-      const project = store.update(projectId, { name: stringField(input, 'name'), instructions: stringField(input, 'instructions') })
+      if (input.isolation !== undefined && typeof input.isolation !== 'boolean') throw new ProjectError('invalid', '"isolation" must be true or false')
+      if (input.isolation === true && !canIsolate(store.get(projectId).cwd)) {
+        throw new ProjectError('invalid', 'threads can only be isolated when the working directory is the top of a git repository with at least one commit')
+      }
+      const project = store.update(projectId, { name: stringField(input, 'name'), instructions: stringField(input, 'instructions'), isolation: input.isolation })
       return json(200, { project: await projectView(store, runtime, project) })
     }
     if (section === 'coordinator' && method === 'POST') {
@@ -155,6 +184,17 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
       }
       const title = stringField(input, 'title')
       if (input.stop === true) runtime.stopSession(store.thread(projectId, threadId).sessionId)
+      let conflict: string | undefined
+      if (input.merge === true) {
+        try {
+          runtime.mergeThread(projectId, threadId)
+        } catch (error: unknown) {
+          if (!(error instanceof ProjectError) || error.code !== 'conflict' || !/does not merge cleanly/.test(error.message)) throw error
+          // Nothing was merged. The thread is the one who can resolve it, so it is asked to, and the person is told.
+          conflict = error.message
+          await runtime.messageThread(projectId, threadId, `Your branch could not be merged. ${error.message.replace(/^thread \S+ /, 'It ')}`.replace('Ask the thread to bring', 'Bring').replace('; then merge.', '.'), { kind: 'user' })
+        }
+      }
       if (title !== undefined) await runtime.renameThread(projectId, threadId, title)
       if (typeof input.resolved === 'boolean') store.setResolved(projectId, threadId, input.resolved)
       if (input.remindDays !== undefined) {
@@ -166,7 +206,7 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
       }
       const message = stringField(input, 'message')
       if (message !== undefined && message.trim() !== '') await runtime.messageThread(projectId, threadId, message, { kind: 'user' })
-      return json(200, { thread: store.thread(projectId, threadId) })
+      return json(200, { thread: store.thread(projectId, threadId), ...(conflict === undefined ? {} : { conflict }) })
     }
     if (section === 'memory') {
       if (parts[3] === undefined && method === 'GET') return json(200, { documents: store.memoryList(projectId) })
