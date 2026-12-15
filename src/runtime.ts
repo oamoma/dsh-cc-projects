@@ -11,6 +11,8 @@ import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { SessionActivity } from './http.ts'
 import { REPORT_REMINDER, reportNotice, threadBrief } from './prompts.ts'
+import { join } from 'node:path'
+import * as git from './git.ts'
 import { ProjectError, type ProjectRecord, type ProjectStore, type ThreadRecord, type ThreadState } from './store.ts'
 
 const asSessionId = (value: string): SessionId => value as SessionId
@@ -23,6 +25,9 @@ export class ProjectRuntime {
   private readonly reported = new Set<string>()
   /** Threads already reminded in their current turn, so a thread that ignores the reminder can still stop. */
   private readonly reminded = new Set<string>()
+  /** Whether each isolated thread's Session is currently listed in the sidebar; absent means listed. */
+  private readonly shown = new Map<string, boolean>()
+  private reconciling: Promise<void> = Promise.resolve()
   private readonly ctx: Context
   private readonly store: ProjectStore
 
@@ -67,15 +72,17 @@ export class ProjectRuntime {
   }
 
   /** Create a Session in the project's working directory, list it in that Workspace and name it. */
-  private async createSession(project: ProjectRecord, title: string): Promise<Agent> {
+  private async createSession(project: ProjectRecord, title: string, cwd = project.cwd): Promise<Agent> {
     const sessionId = asSessionId(`session-${randomUUID()}`)
     // Created outside the calling agent's driver chain: a thread is an independent Session, not a subagent.
     return this.ctx.agents.withoutInitiator(async () => {
-      await this.ctx.sessionController.create({ sessionId, cwd: project.cwd })
+      await this.ctx.sessionController.create({ sessionId, cwd })
       const agent = await this.agentOf(sessionId)
       try {
+        // A Workspace lists the Sessions of one directory. An isolated thread has a directory of its own,
+        // so it gets a Workspace of its own, named after the project and the thread.
         const registry = this.ctx.workspaceRegistry
-        const workspace = await registry.resolveByPath(project.cwd) ?? await registry.create(project.cwd, project.name)
+        const workspace = await registry.resolveByPath(cwd) ?? await registry.create(cwd, cwd === project.cwd ? project.name : `${project.name} · ${title}`)
         await workspace.attachSession(sessionId)
       } catch (error: unknown) {
         this.ctx.logger.warn(`dsh-projects: session ${sessionId} did not join the workspace at ${project.cwd}: ${String(error)}`)
@@ -128,8 +135,19 @@ export class ProjectRuntime {
     if (title === '') throw new ProjectError('invalid', 'a thread needs a title')
     if (brief === '') throw new ProjectError('invalid', 'a thread needs a brief that says what to do')
     const startedBy = sender.kind === 'agent' ? 'coordinator' : 'user'
-    const agent = await this.createSession(project, title)
-    const thread = this.store.addThread(projectId, { sessionId: agent.id, title, brief, startedBy })
+    const id = this.store.reserveThread(projectId)
+    let isolated: { worktree: string; branch: string; base: string } | undefined
+    if (project.isolation === true && git.canIsolate(project.cwd)) {
+      const worktree = join(this.store.threadsDir(projectId), id)
+      const branch = `dsh/${projectId}/${id}`
+      try {
+        isolated = { worktree, ...git.addWorktree(project.cwd, worktree, branch) }
+      } catch (error: unknown) {
+        throw new ProjectError('conflict', `could not create a worktree for the thread: ${error instanceof git.GitError ? error.output : String(error)}`)
+      }
+    }
+    const agent = await this.createSession(project, title, isolated?.worktree)
+    const thread = this.store.addThread(projectId, { id, sessionId: agent.id, title, brief, startedBy, ...isolated })
     this.ctx.emit('dsh-projects/roles-changed')
     await this.deliver(agent, threadBrief(project, title, brief, startedBy), sender, 'followup')
     return thread
@@ -150,11 +168,15 @@ export class ProjectRuntime {
         ? `Thread ${from.thread.id} "${from.thread.title}" of this project sent a message:\n`
         : 'The project coordinator sent a message:\n'
     }
+    // New work for a thread that was put away brings it back into view. An isolated thread's Session was archived
+    // when it was resolved, and an archived Session does not wake, so it is restored before the message arrives.
+    if (thread.resolved) {
+      this.store.setResolved(projectId, threadId, false)
+      await this.reconciling
+    }
     const agent = await this.agentOf(thread.sessionId)
     const id = await this.deliver(agent, `${prefix}${text}`, sender, 'steer')
     if (thread.state !== 'working') this.store.setState(projectId, threadId, 'working')
-    // New work for a thread that was put away brings it back into view.
-    if (thread.resolved) this.store.setResolved(projectId, threadId, false)
     if (thread.remindAt !== undefined) this.store.setReminder(projectId, threadId, undefined)
     return id
   }
@@ -176,6 +198,8 @@ export class ProjectRuntime {
    */
   async report(projectId: string, threadId: string, report: { state: ThreadState; summary: string; files?: readonly string[] }, agent: Agent): Promise<ThreadRecord> {
     if (report.summary.trim() === '') throw new ProjectError('invalid', 'a report needs a summary')
+    // What a thread reports is what its branch holds: commit before the report is recorded.
+    this.checkpoint(projectId, threadId)
     const thread = this.store.report(projectId, threadId, report)
     this.reported.add(thread.sessionId)
     const project = this.store.get(projectId)
@@ -189,6 +213,140 @@ export class ProjectRuntime {
       }
     }
     return thread
+  }
+
+  /**
+   * Commit everything in an isolated thread's worktree to its branch.
+   * @returns the thread, with its latest commit recorded; unchanged for a thread that shares the working directory.
+   */
+  checkpoint(projectId: string, threadId: string): ThreadRecord {
+    const thread = this.store.thread(projectId, threadId)
+    if (thread.worktree === undefined) return thread
+    try {
+      const result = git.checkpoint(thread.worktree, `${thread.title} (${thread.id})`)
+      return result.head === thread.head ? thread : this.store.setCommits(projectId, threadId, { head: result.head })
+    } catch (error: unknown) {
+      const unresolved = git.conflicts(thread.worktree)
+      if (unresolved.length > 0) {
+        throw new ProjectError('conflict', `these files still have conflict markers: ${unresolved.join(', ')}. Resolve them, then report again.`)
+      }
+      throw new ProjectError('conflict', `could not commit the thread's work: ${error instanceof git.GitError ? error.output : String(error)}`)
+    }
+  }
+
+  /**
+   * Merge an isolated thread's branch into the branch checked out in the project's working directory.
+   * @returns the thread and a summary for whoever asked.
+   */
+  mergeThread(projectId: string, threadId: string): { readonly thread: ThreadRecord; readonly into: string; readonly commits: number } {
+    const project = this.store.get(projectId)
+    const current = this.store.thread(projectId, threadId)
+    if (current.worktree === undefined || current.branch === undefined) {
+      throw new ProjectError('invalid', `thread ${threadId} works in the project's working directory directly; there is nothing to merge`)
+    }
+    if (this.isRunning(current.sessionId)) throw new ProjectError('conflict', `thread ${threadId} is still working; merge it after it reports`)
+    const thread = this.checkpoint(projectId, threadId)
+    const commits = git.ahead(project.cwd, current.branch)
+    const into = git.currentBranch(project.cwd)
+    if (commits > 0) {
+      try {
+        git.mergeBranch(project.cwd, current.branch, `Merge thread ${thread.id}: ${thread.title}`)
+      } catch (error: unknown) {
+        const detail = error instanceof git.GitError ? error.output : String(error)
+        throw new ProjectError('conflict', `thread ${threadId} does not merge cleanly into ${into}. ${detail}\nAsk the thread to bring in the latest ${into} with project_sync, resolve the conflicts and report again; then merge.`)
+      }
+    }
+    return { thread: this.store.setCommits(projectId, threadId, { mergedHead: thread.head }), into, commits }
+  }
+
+  /**
+   * Bring the project's branch, or another thread's checkpointed work, into an isolated thread's worktree.
+   * @param fromThreadId - another thread of the project; omitted for the project's own branch.
+   * @returns the conflicting paths, empty when everything applied cleanly.
+   */
+  syncThread(projectId: string, threadId: string, fromThreadId?: string): { readonly from: string; readonly conflicts: string[] } {
+    const project = this.store.get(projectId)
+    const thread = this.checkpoint(projectId, threadId)
+    if (thread.worktree === undefined) throw new ProjectError('invalid', 'this thread already works in the project\'s working directory')
+    let ref: string
+    if (fromThreadId === undefined) ref = git.head(project.cwd)
+    else {
+      const other = this.store.thread(projectId, fromThreadId)
+      if (other.branch === undefined) throw new ProjectError('invalid', `thread ${fromThreadId} has no branch of its own`)
+      ref = other.branch
+    }
+    const from = fromThreadId === undefined ? git.currentBranch(project.cwd) : `thread ${fromThreadId}`
+    try {
+      const conflicts = git.mergeInto(thread.worktree, ref, `Bring in ${from}`)
+      if (conflicts.length === 0) this.store.setCommits(projectId, threadId, { head: git.head(thread.worktree) })
+      return { from, conflicts }
+    } catch (error: unknown) {
+      throw new ProjectError('conflict', `could not bring in ${from}: ${error instanceof git.GitError ? error.output : String(error)}`)
+    }
+  }
+
+  /** Before a project is deleted: stop its Sessions, keep every thread's work on its branch, drop the worktrees. */
+  async retireProject(projectId: string): Promise<number> {
+    const project = this.store.get(projectId)
+    const stopped = this.stopProject(projectId)
+    const registry = this.ctx.workspaceRegistry
+    // The project's Sessions are archived, so they leave the sidebar while dsh keeps their history.
+    const sessions = [...(project.coordinatorSessionId === undefined ? [] : [project.coordinatorSessionId]), ...project.threads.map(thread => thread.sessionId)]
+    for (const sessionId of sessions) {
+      try {
+        await registry.archiveSession(asSessionId(sessionId), { stopActivity: true })
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`dsh-projects: session ${sessionId} was not archived: ${String(error)}`)
+      }
+    }
+    for (const thread of project.threads) {
+      if (thread.worktree === undefined) continue
+      try { git.checkpoint(thread.worktree, `${thread.title} (${thread.id})`) } catch { /* the branch keeps what was committed */ }
+      await this.dropWorkspace(thread.worktree)
+      git.removeWorktree(project.cwd, thread.worktree)
+      this.shown.delete(thread.sessionId)
+    }
+    // The Workspace of a directory this plugin created goes with the project; one the person pointed at stays theirs.
+    if (this.store.ownsWorkspace(projectId)) await this.dropWorkspace(project.cwd)
+    return stopped
+  }
+
+  private async dropWorkspace(path: string): Promise<void> {
+    try {
+      const registry = this.ctx.workspaceRegistry
+      const workspace = await registry.resolveByPath(path)
+      if (workspace !== undefined) await registry.delete(workspace.id)
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`dsh-projects: workspace at ${path} was not removed: ${String(error)}`)
+    }
+  }
+
+  /**
+   * Keep the sidebar in step with the thread list: an isolated thread has a Workspace of its own while it is open,
+   * and leaves the sidebar when it is resolved. Its worktree and history stay, so reopening brings it back.
+   */
+  private async reconcileSidebar(): Promise<void> {
+    const registry = this.ctx.workspaceRegistry
+    for (const project of this.store.list()) {
+      for (const thread of project.threads) {
+        if (thread.worktree === undefined) continue
+        const visible = !thread.resolved
+        if ((this.shown.get(thread.sessionId) ?? true) === visible) continue
+        this.shown.set(thread.sessionId, visible)
+        try {
+          if (visible) {
+            await registry.unarchiveSession(asSessionId(thread.sessionId))
+            const workspace = await registry.resolveByPath(thread.worktree) ?? await registry.create(thread.worktree, `${project.name} · ${thread.title}`)
+            await workspace.attachSession(asSessionId(thread.sessionId))
+          } else {
+            await registry.archiveSession(asSessionId(thread.sessionId), { stopActivity: true })
+            await this.dropWorkspace(thread.worktree)
+          }
+        } catch (error: unknown) {
+          this.ctx.logger.warn(`dsh-projects: sidebar entry of ${thread.id} was not updated: ${String(error)}`)
+        }
+      }
+    }
   }
 
   /** Cancel a Session's running turn, if it has one. Its pending messages stay queued. */
@@ -228,6 +386,13 @@ export class ProjectRuntime {
 
   /** Wire turn tracking: a thread that works again is `working`, and one that stops silently is asked to report. */
   observe(): void {
+    // Resolved threads found at startup were already taken out of the sidebar by an earlier run.
+    for (const project of this.store.list()) {
+      for (const thread of project.threads) if (thread.worktree !== undefined) this.shown.set(thread.sessionId, !thread.resolved)
+    }
+    this.ctx.effect(() => this.store.onChange(() => {
+      this.reconciling = this.reconciling.then(() => this.reconcileSidebar()).catch(() => undefined)
+    }), 'dsh-projects: sidebar sync')
     this.ctx.on('agent/status', ({ agent, status }) => {
       const role = this.store.roleOf(agent.id)
       if (role === undefined) return

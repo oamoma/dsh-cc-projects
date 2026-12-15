@@ -11,6 +11,9 @@ const SHARED_TOOLS = ['project_memory_read', 'project_memory_write', 'project_fi
 const BOTH_ROLES = ['project_thread_message', 'project_thread_list', 'project_thread_read', 'project_thread_rename', ...SHARED_TOOLS] as const
 const COORDINATOR_TOOLS = ['project_thread_start', 'project_thread_resolve', ...BOTH_ROLES] as const
 const THREAD_TOOLS = ['project_report', 'project_checklist', 'project_message_coordinator', ...BOTH_ROLES] as const
+/** Offered only where threads are isolated: to the coordinator of such a project, and to a thread with a branch. */
+const MERGE_TOOL = 'project_thread_merge'
+const SYNC_TOOL = 'project_sync'
 
 /** States a thread may report; `working` is what a thread is while it runs, so it is not reported. */
 const REPORT_STATES = THREAD_STATES.filter(state => state !== 'working')
@@ -26,6 +29,7 @@ function threadView(thread: ThreadRecord, running: boolean) {
     resolved: thread.resolved,
     summary: thread.summary,
     files: [...(thread.files ?? [])],
+    ...(thread.branch === undefined ? {} : { branch: thread.branch, merge: thread.head === thread.base ? 'no changes' : thread.head === thread.mergedHead ? 'merged' : 'not merged' }),
     checklist: thread.checklist.map(item => `[${item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '~' : ' '}] ${item.content}`),
     session_id: thread.sessionId,
   }
@@ -288,10 +292,43 @@ export function registerTools(ctx: Context, store: ProjectStore, runtime: Projec
       if (args.from === undefined || args.from.trim() === '') {
         return { shared_folder: store.filesDir(role.project.id), files: store.filesList(role.project.id).map(entry => ({ path: entry.path, bytes: entry.size })) }
       }
-      const saved = store.fileImport(role.project.id, args.from, args.as)
+      const saved = store.fileImport(role.project.id, args.from, args.as, role.role === 'thread' ? role.thread.worktree : undefined)
       return { ...saved, shared_folder: store.filesDir(role.project.id) }
     }),
   })), 'dsh-projects.project_file_save')
+
+  ctx.effect(() => tools.register(defineTool({
+    name: MERGE_TOOL,
+    host: 'independent',
+    description: 'Merge a thread\'s branch into the branch checked out in the project\'s working directory. Use it after the thread reported, when its work should land. A merge that conflicts changes nothing and says which files conflict.',
+    parameters: {
+      thread_id: { type: 'string', required: true, description: 'Thread handle such as "t2", from project_thread_list.' },
+    },
+    output: json,
+    presentCall: args => ({ card: 'generic', kind: 'other', title: 'Merge project thread', rawInput: args.thread_id }),
+    execute: (args, exec) => guarded(() => {
+      const role = roleOf(exec.agent, MERGE_TOOL)
+      if (role.role !== 'coordinator') throw new ToolContextUnavailableError(`${MERGE_TOOL} is only available to the coordinator`)
+      const merged = runtime.mergeThread(role.project.id, args.thread_id)
+      return { thread_id: merged.thread.id, merged_into: merged.into, commits: merged.commits }
+    }),
+  })), `dsh-projects.${MERGE_TOOL}`)
+
+  ctx.effect(() => tools.register(defineTool({
+    name: SYNC_TOOL,
+    host: 'independent',
+    description: 'Bring newer work into your working directory: the project\'s branch as it is now, or another thread\'s reported work. Your own changes are committed first. If files conflict they are left with conflict markers for you to fix; calling project_report afterwards concludes the merge.',
+    parameters: {
+      from_thread: { type: 'string', description: 'Another thread\'s handle such as "t2", to bring in what it has reported. Omit to bring in the project\'s branch.' },
+    },
+    output: json,
+    execute: (args, exec) => guarded(() => {
+      const role = roleOf(exec.agent, SYNC_TOOL)
+      if (role.role !== 'thread') throw new ToolContextUnavailableError(`${SYNC_TOOL} is only available in a thread`)
+      const result = runtime.syncThread(role.project.id, role.thread.id, args.from_thread === undefined || args.from_thread.trim() === '' ? undefined : args.from_thread)
+      return { brought_in: result.from, conflicts: result.conflicts, clean: result.conflicts.length === 0 }
+    }),
+  })), `dsh-projects.${SYNC_TOOL}`)
 
   // dsh's own wait tool would hold the coordinator's turn open and spend a model step on every timeout.
   // A thread's report already starts a new turn for the coordinator, so it is refused there.
@@ -304,7 +341,9 @@ export function registerTools(ctx: Context, store: ProjectStore, runtime: Projec
 
   const sync = (agent: Agent): void => {
     const role = store.roleOf(agent.id)
-    tools.set(agent, role === undefined ? [] : role.role === 'coordinator' ? COORDINATOR_TOOLS : THREAD_TOOLS)
+    if (role === undefined) tools.set(agent, [])
+    else if (role.role === 'coordinator') tools.set(agent, role.project.isolation === true ? [...COORDINATOR_TOOLS, MERGE_TOOL] : COORDINATOR_TOOLS)
+    else tools.set(agent, role.thread.worktree === undefined ? THREAD_TOOLS : [...THREAD_TOOLS, SYNC_TOOL])
   }
   const syncAll = (): void => { for (const agent of ctx.agents.list()) sync(agent) }
   ctx.on('agent/created', ({ agent }) => { sync(agent); return undefined })

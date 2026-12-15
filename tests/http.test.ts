@@ -27,7 +27,8 @@ function setup() {
     },
     renameThread: async (projectId, threadId, title) => store.renameThread(projectId, threadId, title),
     stopSession: (sessionId) => running.delete(sessionId),
-    stopProject: projectId => store.get(projectId).threads.filter(thread => running.delete(thread.sessionId)).length,
+    retireProject: async projectId => store.get(projectId).threads.filter(thread => running.delete(thread.sessionId)).length,
+    mergeThread: (projectId, threadId) => ({ thread: store.setCommits(projectId, threadId, { mergedHead: store.thread(projectId, threadId).head }), into: 'main', commits: 1 }),
     messageThread: async (_projectId, threadId, text) => { sent.push(`${threadId}:${text}`); return 'm1' },
     messageCoordinator: async (projectId, text) => {
       sent.push(`coordinator:${text}`)
@@ -136,4 +137,15 @@ test('stopping a thread and deleting a project stop the sessions that are runnin
   const deleted = (await call('DELETE', `/projects/${id}`)).body
   assert.deepEqual(deleted, { deleted: true, stopped: 1 })
   assert.equal(running.size, 0)
+})
+
+test('a folder made for the project is a repository and isolates threads; a plain folder does not', async () => {
+  const { call } = setup()
+  const own = (await call('POST', '/projects', { name: 'Own' })).body.project
+  assert.equal(own.isolation, true)
+  assert.equal(own.canIsolate, true)
+  const plain = (await call('POST', '/projects', { name: 'Plain', cwd: mkdtempSync(join(tmpdir(), 'dsh-plain-')) })).body.project
+  assert.equal(plain.isolation, false)
+  assert.equal((await call('POST', `/projects/${plain.id}`, { isolation: true })).status, 400)
+  assert.equal((await call('POST', `/projects/${own.id}`, { isolation: false })).body.project.isolation, false)
 })

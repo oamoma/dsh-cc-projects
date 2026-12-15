@@ -48,6 +48,14 @@ export interface ThreadRecord {
   readonly resolved: boolean
   /** Shared-folder paths the latest report delivered. */
   readonly files?: readonly string[]
+  /** With isolation: the thread's own working directory, a git worktree of the project's repository. */
+  readonly worktree?: string
+  /** With isolation: the branch checked out in the worktree. */
+  readonly branch?: string
+  /** With isolation: the commit the branch started from, its latest checkpoint, and the checkpoint last merged. */
+  readonly base?: string
+  readonly head?: string
+  readonly mergedHead?: string
   /** Set aside until this time: the thread leaves the lists that ask for attention and returns when it passes. */
   readonly remindAt?: number
   readonly createdAt: number
@@ -62,6 +70,8 @@ export interface ProjectRecord {
   /** Working directory of the project's sessions. */
   readonly cwd: string
   readonly coordinatorSessionId?: string
+  /** New threads get their own git worktree and branch instead of sharing the working directory. */
+  readonly isolation?: boolean
   readonly threads: readonly ThreadRecord[]
   readonly nextThread: number
   readonly createdAt: number
@@ -217,6 +227,10 @@ export class ProjectStore {
   projectDir(id: string): string { return join(this.root, id) }
   memoryDir(id: string): string { return join(this.root, id, 'memory') }
   filesDir(id: string): string { return join(this.root, id, 'files') }
+  /** Where the worktrees of isolated threads live, one folder per thread. */
+  threadsDir(id: string): string { return join(this.root, id, 'threads') }
+  /** Whether the project's working directory is the one created for it inside the project folder. */
+  ownsWorkspace(id: string): boolean { return this.get(id).cwd === join(this.root, id, 'workspace') }
 
   list(): ProjectRecord[] {
     return [...this.projects.values()].sort((a, b) => a.createdAt - b.createdAt)
@@ -238,7 +252,8 @@ export class ProjectStore {
     if (name === '') throw new ProjectError('invalid', 'a project needs a name')
     const base = slug(name)
     let id = base
-    for (let n = 2; this.projects.has(id); n += 1) id = `${base}-${n}`
+    // A deleted project can leave its folder behind with work in it; a new project never moves into one.
+    for (let n = 2; this.projects.has(id) || statSync(join(this.root, id), { throwIfNoEntry: false }) !== undefined; n += 1) id = `${base}-${n}`
     const cwd = input.cwd?.trim()
     if (cwd !== undefined && cwd !== '') {
       const stats = statSync(cwd, { throwIfNoEntry: false })
@@ -258,11 +273,15 @@ export class ProjectStore {
     })
   }
 
-  update(id: string, patch: { name?: string; instructions?: string }): ProjectRecord {
+  update(id: string, patch: { name?: string; instructions?: string; isolation?: boolean }): ProjectRecord {
     const project = this.get(id)
     const name = patch.name === undefined ? project.name : patch.name.trim()
     if (name === '') throw new ProjectError('invalid', 'a project needs a name')
-    return this.save({ ...project, name, instructions: patch.instructions === undefined ? project.instructions : patch.instructions.trim() })
+    return this.save({
+      ...project, name,
+      instructions: patch.instructions === undefined ? project.instructions : patch.instructions.trim(),
+      isolation: patch.isolation ?? project.isolation,
+    })
   }
 
   /** Forget a project and delete its memory and shared files. Its dsh Sessions and working directory stay. */
@@ -273,6 +292,7 @@ export class ProjectStore {
     rmSync(join(this.root, id, 'project.json'), { force: true })
     rmSync(this.memoryDir(id), { recursive: true, force: true })
     rmSync(this.filesDir(id), { recursive: true, force: true })
+    rmSync(this.threadsDir(id), { recursive: true, force: true })
     // The default working directory lives inside the project folder; keep whatever work it holds.
     try { rmdirSync(this.projectDir(id)) } catch { /* not empty: the workspace is still there */ }
     this.touch()
@@ -299,15 +319,27 @@ export class ProjectStore {
     return thread
   }
 
-  addThread(projectId: string, input: { sessionId: string; title: string; brief: string; startedBy: ThreadRecord['startedBy'] }): ThreadRecord {
+  /** Take the next thread handle now, for work that must name the thread before its Session exists. */
+  reserveThread(projectId: string): string {
+    const project = this.get(projectId)
+    this.save({ ...project, nextThread: project.nextThread + 1 })
+    return `t${project.nextThread}`
+  }
+
+  addThread(projectId: string, input: {
+    id?: string
+    sessionId: string; title: string; brief: string; startedBy: ThreadRecord['startedBy']
+    worktree?: string; branch?: string; base?: string
+  }): ThreadRecord {
     const project = this.get(projectId)
     const now = Date.now()
     const thread: ThreadRecord = {
-      id: `t${project.nextThread}`, sessionId: input.sessionId, title: input.title.trim() || `Thread ${project.nextThread}`,
+      id: input.id ?? `t${project.nextThread}`, sessionId: input.sessionId, title: input.title.trim() || `Thread ${project.nextThread}`,
       brief: input.brief, startedBy: input.startedBy, state: 'working', summary: '', checklist: [], reports: [],
       resolved: false, createdAt: now, updatedAt: now,
+      ...(input.worktree === undefined ? {} : { worktree: input.worktree, branch: input.branch, base: input.base, head: input.base }),
     }
-    this.save({ ...project, threads: [...project.threads, thread], nextThread: project.nextThread + 1 })
+    this.save({ ...project, threads: [...project.threads, thread], nextThread: input.id === undefined ? project.nextThread + 1 : project.nextThread })
     return thread
   }
 
@@ -352,6 +384,13 @@ export class ProjectStore {
 
   setChecklist(projectId: string, threadId: string, checklist: readonly ChecklistItem[]): ThreadRecord {
     return this.patchThread(projectId, threadId, thread => ({ ...thread, checklist: checklist.map(item => ({ content: item.content, status: item.status })) }))
+  }
+
+  /** Record a thread's latest checkpoint, and the checkpoint that was merged when one was. */
+  setCommits(projectId: string, threadId: string, commits: { head?: string; mergedHead?: string }): ThreadRecord {
+    return this.patchThread(projectId, threadId, thread => ({
+      ...thread, head: commits.head ?? thread.head, mergedHead: commits.mergedHead ?? thread.mergedHead,
+    }))
   }
 
   setResolved(projectId: string, threadId: string, resolved: boolean): ThreadRecord {
@@ -446,24 +485,26 @@ export class ProjectStore {
   }
 
   /**
-   * Copy a file from the project's working directory into the shared folder.
+   * Copy a file from a working directory into the shared folder.
    * @param source - path of an existing file, absolute or relative to the working directory; it must resolve inside it.
    * @param as - destination path inside the shared folder; defaults to the source's file name.
+   * @param from - the working directory to copy from: an isolated thread's worktree. Defaults to the project's.
    * @returns the shared path and size.
    */
-  fileImport(projectId: string, source: string, as?: string): { path: string; bytes: number } {
+  fileImport(projectId: string, source: string, as?: string, from?: string): { path: string; bytes: number } {
     const project = this.get(projectId)
-    const absolute = isAbsolute(source) ? source : resolve(project.cwd, source)
+    const cwd = from ?? project.cwd
+    const absolute = isAbsolute(source) ? source : resolve(cwd, source)
     let real: string
     let root: string
     try {
       real = realpathSync(absolute)
-      root = realpathSync(project.cwd)
+      root = realpathSync(cwd)
     } catch {
       throw new ProjectError('not_found', `file "${source}" does not exist`)
     }
     if (real !== root && !real.startsWith(root + sep)) {
-      throw new ProjectError('invalid', `"${source}" is outside the project working directory ${project.cwd}; copy it there first`)
+      throw new ProjectError('invalid', `"${source}" is outside the working directory ${cwd}; copy it there first`)
     }
     const stats = statSync(real)
     if (!stats.isFile()) throw new ProjectError('invalid', `"${source}" is not a file`)

@@ -123,11 +123,14 @@ async function ui() {
   // Settings: rename, change the instructions, then delete the project with its confirmation.
   await tab(3)
   const renamed = `${name} 改名`
-  await page.locator('.dshp-tabpanel .dshp-form input').fill(renamed)
+  check('a project made with its own folder isolates threads by default', (await project(name)).isolation === true)
+  await page.locator('.dshp-tabpanel .dshp-form input[type=checkbox]').uncheck()
+  await page.locator('.dshp-tabpanel .dshp-form input.dshp-input').fill(renamed)
   await page.locator('.dshp-tabpanel .dshp-form textarea').fill('回答要简短。')
   await page.locator('.dshp-tabpanel .dshp-form .dshp-button-primary').click()
   const after = await until(() => project(renamed))
   check('name and instructions are saved', after?.instructions === '回答要简短。')
+  check('thread isolation can be switched off', after?.isolation === false)
   check('the rail shows the new name', await until(async () => await page.locator('.dshp-project', { hasText: renamed }).count() === 1))
   await shot('settings')
   await page.locator('.dshp-tabpanel .dshp-button-danger').click()
@@ -199,6 +202,12 @@ async function threads() {
   check('thread is listed under "needs you"', (await group('写一份说明').innerText()).startsWith('需要你处理'))
   await shot('thread-review-ready')
 
+  // 1b. The thread worked on its own branch; merging it from the card lands the work in the project.
+  check('thread worked on a branch of its own that is not merged yet', first?.branch !== undefined && first.unmerged === true, `${first?.branch} ${first?.unmerged}`)
+  await card('写一份说明').getByRole('button', { name: '合并', exact: true }).click()
+  check('merging from the card marks the thread merged', await until(async () => (await thread('t1')).merged === true))
+  check('the merge button goes away once merged', await until(async () => await card('写一份说明').getByRole('button', { name: '合并', exact: true }).count() === 0))
+
   // 2. Rename from the card.
   await card('写一份说明').getByRole('button', { name: '重命名' }).click()
   // While renaming, the title is an input's value, so the card can no longer be found by its text.
@@ -233,6 +242,7 @@ async function threads() {
   check('thread reports again after the reply', second?.state === 'done' && second.reports.length === 2, `${second?.state} ${second?.reports.length}`)
   const again = await download(page, card('写项目说明').locator('.dshp-output'))
   check('the shared file carries the follow-up change', again.data.toString().includes('第二版'), again.data.toString().slice(0, 80))
+  check('new work after a merge shows as not merged again', (await thread('t1')).unmerged === true)
 
   // 5. A thread that stops without reporting is reminded once.
   await start('只打个招呼', '只回复两个字“好的”，然后直接结束。这一步不要调用任何工具。')

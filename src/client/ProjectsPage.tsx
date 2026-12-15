@@ -153,6 +153,7 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
         ) : (
           <h4 className="dshp-thread-title" title={t('thread.rename')} onDoubleClick={() => { setTitle(thread.title); setRenaming(true) }}>{thread.title}</h4>
         )}
+        {thread.merged ? <span className="dshp-badge dshp-badge-done">{t('thread.merged')}</span> : null}
         {thread.snoozed && thread.remindAt !== undefined ? (
           <span className="dshp-badge dshp-badge-snoozed">{t('thread.snoozed')} · {relativeTime(thread.remindAt, t)}</span>
         ) : null}
@@ -173,6 +174,12 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
           ))}
         </ul>
       ) : null}
+      {thread.branch === undefined ? null : (
+        <p className="dshp-meta">
+          {t('thread.branch')} <code className="dshp-mono">{thread.branch}</code>
+          {thread.unmerged ? ` · ${t('thread.unmerged')}` : ''}
+        </p>
+      )}
       {thread.checklist.length > 0 ? (
         <div className="dshp-checklist">
           <div className="dshp-progress" role="progressbar" aria-valuemin={0} aria-valuemax={thread.checklist.length} aria-valuenow={completed}>
@@ -208,6 +215,14 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
           ) : null}
           {thread.state === 'stopped' ? (
             <button type="button" className="dshp-button dshp-button-primary" onClick={() => { void update({ message: t('thread.resume.message') }) }}>{t('thread.resume')}</button>
+          ) : null}
+          {thread.unmerged && !thread.running ? (
+            <button
+              type="button" className="dshp-button dshp-button-primary"
+              onClick={() => { void run(async () => { if ((await api.updateThread(project.id, thread.id, { merge: true })).conflict !== undefined) throw new ApiError(t('thread.merge.conflict')) }) }}
+            >
+              {t('thread.merge')}
+            </button>
           ) : null}
           <button type="button" className="dshp-button" onClick={() => { setReplying(true) }}>{t('thread.reply')}</button>
           <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { setTitle(thread.title); setRenaming(true) }}>{t('thread.rename')}</button>
@@ -428,9 +443,10 @@ function FilesTab({ project, t, api, run, stamp }: { project: ProjectView; t: T;
 function SettingsTab({ project, t, api, run, onDeleted }: { project: ProjectView; t: T; api: Api; run: Run; onDeleted: () => void }) {
   const [name, setName] = useState(project.name)
   const [instructions, setInstructions] = useState(project.instructions)
+  const [isolation, setIsolation] = useState(project.isolation)
   const [saved, setSaved] = useState(false)
   const [confirming, setConfirming] = useState(false)
-  const dirty = name !== project.name || instructions !== project.instructions
+  const dirty = name !== project.name || instructions !== project.instructions || isolation !== project.isolation
   return (
     <div className="dshp-stack">
       <div className="dshp-card dshp-form">
@@ -440,6 +456,11 @@ function SettingsTab({ project, t, api, run, onDeleted }: { project: ProjectView
         <Field label={t('form.instructions')}>
           <textarea className="dshp-input" rows={10} value={instructions} placeholder={t('form.instructions.placeholder')} onChange={(event) => { setInstructions(event.target.value); setSaved(false) }} />
         </Field>
+        <label className="dshp-toggle">
+          <input type="checkbox" checked={isolation} disabled={!project.canIsolate} onChange={(event) => { setIsolation(event.target.checked); setSaved(false) }} />
+          {t('settings.isolation')}
+        </label>
+        <p className="dshp-muted">{t(project.canIsolate ? 'settings.isolation.hint' : 'settings.isolation.unavailable')}</p>
         <dl className="dshp-facts">
           <dt>{t('settings.cwd')}</dt><dd className="dshp-mono">{project.cwd}</dd>
           <dt>{t('settings.shared')}</dt><dd className="dshp-mono">{project.sharedDir}</dd>
@@ -448,7 +469,7 @@ function SettingsTab({ project, t, api, run, onDeleted }: { project: ProjectView
           <span className="dshp-grow dshp-muted">{saved ? t('settings.saved') : ''}</span>
           <button
             type="button" className="dshp-button dshp-button-primary" disabled={!dirty || name.trim() === ''}
-            onClick={() => { void run(async () => { await api.updateProject(project.id, { name, instructions }); setSaved(true) }) }}
+            onClick={() => { void run(async () => { await api.updateProject(project.id, { name, instructions, isolation }); setSaved(true) }) }}
           >
             {t('settings.save')}
           </button>

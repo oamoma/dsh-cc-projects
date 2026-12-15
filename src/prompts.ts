@@ -20,7 +20,7 @@ How a project works:
 const THREAD_POLICY = `You are working in a thread of a project. A thread is one piece of work with its own session; the coordinator or the person started it with the brief in your first message.
 
 How to work:
-- Do the work in the project's working directory. Keep going until the work is done or you are blocked on a person.
+- Do the work in your working directory. Keep going until the work is done or you are blocked on a person.
 - Keep your progress visible with project_checklist: post the steps when you start and update them as each one completes.
 - Before you stop, call project_report once with your state and a short summary that leads with the outcome: review_ready when you delivered something to review, done when nothing is left, blocked when you need an answer (say exactly what you need), failed when you could not do it. The coordinator and the person see that report; they do not see the rest of this session unless they open it.
 - Name every file you deliver in the report's "files", after copying it into the shared folder with project_file_save, so the person gets a download link.
@@ -33,9 +33,20 @@ const SHARED_POLICY = `Shared memory: the project has a memory folder of markdow
 
 Shared files: the project has a shared folder for files the person or another thread should receive. You can read it directly. It is outside the working directory, so do not write into it yourself: write the file in the working directory and copy it in with project_file_save. Keep scratch work out of it.`
 
+const COORDINATOR_ISOLATION = `Branches: each thread of this project works in its own git worktree, on its own branch that starts from the commit the project's working directory was on when the thread started. Threads do not see each other's changes, and nothing a thread does reaches the project's working directory until its branch is merged.
+- A thread's work is committed to its branch when it reports. Merge it into the project's branch with project_thread_merge. Merge a thread that reported done when its work should land. Leave a review_ready thread for the person to merge from the Projects panel, unless they asked you to merge.
+- When one thread needs another's work, merge the first thread before you start the second, or tell the second to bring it in with project_sync.
+- When a merge reports a conflict, nothing was changed. Message the thread to run project_sync, resolve the conflicts and report again, then merge again.
+- Do not edit the project's working directory yourself while threads are working, and do not write its path into a brief: each thread has its own directory.`
+
+const THREAD_ISOLATION = (thread: ThreadRecord): string => `Your working directory is ${thread.worktree}: a git worktree of the project's repository on your own branch, ${thread.branch}. Other threads cannot see your changes and you cannot see theirs. Work only inside it; the project's own working directory is not yours to edit.
+- Do not run git commit, merge, rebase, checkout or push yourself. Everything in your working directory is committed to your branch each time you call project_report, and the coordinator or the person merges your branch.
+- To get work that landed in the project's branch after you started, or another thread's reported work, call project_sync. If it reports conflicts, fix the marked files and call project_report; that concludes the merge.`
+
 function threadLine(thread: ThreadRecord): string {
   const summary = thread.summary === '' ? '' : ` — ${thread.summary.replace(/\s+/g, ' ').slice(0, 160)}`
-  return `- ${thread.id} "${thread.title}" [${thread.state}${thread.resolved ? ', resolved' : ''}]${summary}`
+  const branch = thread.branch === undefined || thread.head === thread.base ? '' : thread.head === thread.mergedHead ? ', merged' : ', not merged'
+  return `- ${thread.id} "${thread.title}" [${thread.state}${thread.resolved ? ', resolved' : ''}${branch}]${summary}`
 }
 
 /**
@@ -47,12 +58,12 @@ function threadLine(thread: ThreadRecord): string {
 export function policySection(role: SessionRole, sharedFilesDir: string): string {
   const { project } = role
   const head = role.role === 'coordinator'
-    ? COORDINATOR_POLICY
-    : `${THREAD_POLICY}\n\nThis thread is ${role.thread.id}, titled "${role.thread.title}".`
+    ? `${COORDINATOR_POLICY}${project.isolation === true ? `\n\n${COORDINATOR_ISOLATION}` : ''}`
+    : `${THREAD_POLICY}\n\nThis thread is ${role.thread.id}, titled "${role.thread.title}".${role.thread.worktree === undefined ? '' : `\n\n${THREAD_ISOLATION(role.thread)}`}`
   const instructions = project.instructions === ''
     ? ''
     : `\n\n<project_instructions>\nThe person's standing instructions for every session of this project:\n${project.instructions}\n</project_instructions>`
-  return `# Project: ${project.name}\n\n${head}\n\n${SHARED_POLICY}\n\nProject working directory: ${project.cwd}\nProject shared folder: ${sharedFilesDir}${instructions}`
+  return `# Project: ${project.name}\n\n${head}\n\n${SHARED_POLICY}\n\n${role.role === 'thread' && role.thread.worktree !== undefined ? `Your working directory: ${role.thread.worktree}\nProject working directory (not yours to edit): ${project.cwd}` : `Project working directory: ${project.cwd}`}\nProject shared folder: ${sharedFilesDir}${instructions}`
 }
 
 /**
@@ -82,7 +93,10 @@ export function threadBrief(project: ProjectRecord, title: string, brief: string
 /** What the coordinator reads when a thread reports. */
 export function reportNotice(thread: ThreadRecord): string {
   const files = thread.files === undefined || thread.files.length === 0 ? '' : `\nDelivered in the shared folder: ${thread.files.join(', ')}`
-  return `Thread ${thread.id} "${thread.title}" reported state ${thread.state}:\n${thread.summary}${files}`
+  const branch = thread.branch === undefined ? '' : thread.head === thread.base
+    ? `\nIts branch ${thread.branch} has no changes.`
+    : thread.head === thread.mergedHead ? `\nIts branch ${thread.branch} is already merged.` : `\nIts work is committed on branch ${thread.branch} and is not merged yet.`
+  return `Thread ${thread.id} "${thread.title}" reported state ${thread.state}:\n${thread.summary}${files}${branch}`
 }
 
 /** Sent once per turn to a thread that is about to stop without having reported. */
