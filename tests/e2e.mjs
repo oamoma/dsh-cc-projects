@@ -222,6 +222,8 @@ async function threads() {
   await card('写项目说明').getByRole('button', { name: '标记为已解决' }).click()
   await until(async () => (await thread('t1')).resolved)
   check('resolved thread moves to "resolved"', await until(async () => (await group('写项目说明').innerText()).startsWith('已解决')))
+  check('a resolved thread is folded to one line', await card('写项目说明').getByRole('button', { name: '回复', exact: true }).count() === 0)
+  await card('写项目说明').locator('.dshp-fold').click()
   await card('写项目说明').getByRole('button', { name: '回复', exact: true }).click()
   await card('写项目说明').locator('.dshp-reply textarea').fill('在 notes.md 末尾再加一行“第二版”，重新存入共享文件夹，然后汇报 done，files 里仍然列出 notes.md。')
   await card('写项目说明').locator('.dshp-reply .dshp-button-primary').click()

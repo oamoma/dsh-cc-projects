@@ -8,7 +8,7 @@
  *   <projectId>/files/         files shared by every thread of the project
  */
 import { randomBytes } from 'node:crypto'
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path'
 
 export const THREAD_STATES = ['working', 'blocked', 'review_ready', 'done', 'failed'] as const
@@ -274,7 +274,7 @@ export class ProjectStore {
     rmSync(this.memoryDir(id), { recursive: true, force: true })
     rmSync(this.filesDir(id), { recursive: true, force: true })
     // The default working directory lives inside the project folder; keep whatever work it holds.
-    try { rmSync(this.projectDir(id)) } catch { /* not empty: the workspace is still there */ }
+    try { rmdirSync(this.projectDir(id)) } catch { /* not empty: the workspace is still there */ }
     this.touch()
   }
 

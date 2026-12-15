@@ -150,7 +150,7 @@ export function registerTools(ctx: Context, store: ProjectStore, runtime: Projec
   ctx.effect(() => tools.register(defineTool({
     name: 'project_thread_resolve',
     host: 'independent',
-    description: 'Resolve a thread, or reopen it. A resolved thread is hidden from the person\'s list. Resolve only when nothing is left for the thread or the person to do; a thread waiting on a review or an answer stays open.',
+    description: 'Resolve a done or failed thread, or reopen a resolved one. A resolved thread is hidden from the person\'s list. Resolve only when nothing is left for the thread or the person to do; a thread that is review_ready, blocked or working cannot be resolved here.',
     parameters: {
       thread_id: { type: 'string', required: true, description: 'Thread handle such as "t2", from project_thread_list.' },
       resolved: { type: 'boolean', required: true, description: 'true resolves, false reopens.' },
@@ -159,6 +159,11 @@ export function registerTools(ctx: Context, store: ProjectStore, runtime: Projec
     execute: (args, exec) => guarded(() => {
       const role = roleOf(exec.agent, 'project_thread_resolve')
       if (role.role !== 'coordinator') throw new ToolContextUnavailableError('project_thread_resolve is only available to the coordinator')
+      const current = store.thread(role.project.id, args.thread_id)
+      // Only finished work is put away for the person; what waits on them stays in their list until they act.
+      if (args.resolved && current.state !== 'done' && current.state !== 'failed') {
+        throw new ToolArgsError([`thread ${current.id} is ${current.state}; only a done or failed thread can be resolved here. A thread that is review_ready or blocked waits on the person, who resolves it from the Projects panel.`])
+      }
       const thread = store.setResolved(role.project.id, args.thread_id, args.resolved)
       return { thread_id: thread.id, resolved: thread.resolved }
     }),
@@ -287,6 +292,15 @@ export function registerTools(ctx: Context, store: ProjectStore, runtime: Projec
       return { ...saved, shared_folder: store.filesDir(role.project.id) }
     }),
   })), 'dsh-projects.project_file_save')
+
+  // dsh's own wait tool would hold the coordinator's turn open and spend a model step on every timeout.
+  // A thread's report already starts a new turn for the coordinator, so it is refused there.
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec.name === 'wait_agent' && exec.agent !== undefined && store.roleOf(exec.agent.id)?.role === 'coordinator') {
+      return { kind: 'deny', reason: 'The project coordinator does not wait for threads. Tell the person what you handed off and end your turn; each thread\'s report arrives as a message and starts a new turn for you.' }
+    }
+    return next()
+  })
 
   const sync = (agent: Agent): void => {
     const role = store.roleOf(agent.id)

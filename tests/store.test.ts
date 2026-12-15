@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -89,6 +89,14 @@ test('removing a project keeps a working directory that still holds work', () =>
   assert.equal(store.roleOf('s1'), undefined)
   assert.equal(store.list().length, 0)
   assert.equal(readFileSync(join(project.cwd, 'keep.txt'), 'utf8'), 'keep')
+})
+
+test('removing a project whose working directory is elsewhere leaves no folder behind', () => {
+  const store = fresh()
+  const project = store.create({ name: 'Elsewhere', cwd: mkdtempSync(join(tmpdir(), 'dsh-cwd-')) })
+  store.memoryWrite(project.id, 'a.md', 'x')
+  store.remove(project.id)
+  assert.equal(existsSync(store.projectDir(project.id)), false)
 })
 
 test('safeJoin normalizes separators and refuses traversal', () => {
