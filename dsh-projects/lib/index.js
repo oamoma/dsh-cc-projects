@@ -257,13 +257,32 @@ var ProjectStore = class {
   /** Record what a thread said about its own state; a report reopens a resolved thread. */
   report(projectId, threadId, report) {
     const summary = report.summary.trim();
+    const files = [...new Set((report.files ?? []).map((path) => {
+      const target = safeJoin(this.filesDir(projectId), path);
+      if (statSync(target.absolute, { throwIfNoEntry: false })?.isFile() !== true) {
+        throw new ProjectError("not_found", `"${path}" is not in the shared folder; copy it there with project_file_save first`);
+      }
+      return target.relative;
+    }))];
     return this.patchThread(projectId, threadId, (thread) => ({
       ...thread,
       state: report.state,
       summary,
+      files,
       resolved: false,
-      reports: [...thread.reports, { at: Date.now(), state: report.state, summary }].slice(-MAX_REPORTS)
+      remindAt: void 0,
+      reports: [...thread.reports, { at: Date.now(), state: report.state, summary, ...files.length > 0 ? { files } : {} }].slice(-MAX_REPORTS)
     }));
+  }
+  /**
+   * Set a thread aside until a time, or cancel that.
+   * @param remindAt - epoch milliseconds in the future, or undefined to cancel.
+   */
+  setReminder(projectId, threadId, remindAt) {
+    if (remindAt !== void 0 && !(Number.isFinite(remindAt) && remindAt > Date.now())) {
+      throw new ProjectError("invalid", "a reminder must be in the future");
+    }
+    return this.patchThread(projectId, threadId, (thread) => ({ ...thread, remindAt }));
   }
   setState(projectId, threadId, state) {
     return this.patchThread(projectId, threadId, (thread) => thread.state === state ? thread : { ...thread, state });
@@ -403,6 +422,7 @@ var API_PREFIX = "/dsh-projects/api";
 var INTENT_HEADER = "x-dsh-projects";
 var MAX_UPLOAD_BYTES = MAX_SHARED_FILE_BYTES;
 var STOPPED_AFTER_MS = 5e3;
+var MAX_REMIND_DAYS = 30;
 var json = (status, body2) => new Response(JSON.stringify(body2), {
   status,
   headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
@@ -422,7 +442,7 @@ async function projectView(store, runtime, project) {
     threads: await Promise.all(project.threads.map(async (thread) => {
       const activity = await runtime.activity(thread.sessionId);
       const stopped = thread.state === "working" && !activity.running && now - thread.updatedAt > STOPPED_AFTER_MS;
-      return { ...thread, ...activity, state: stopped ? "stopped" : thread.state };
+      return { ...thread, ...activity, state: stopped ? "stopped" : thread.state, snoozed: thread.remindAt !== void 0 && thread.remindAt > now };
     }))
   };
 }
@@ -463,7 +483,7 @@ async function handle(request, store, runtime) {
       const mark = (entry, state = "") => `${entry.running ? "r" : ""}${entry.waiting ?? ""}${state}`;
       const live = projects.flatMap((project) => [
         ...project.coordinator === null ? [] : [mark(project.coordinator)],
-        ...project.threads.map((thread) => mark(thread, thread.state))
+        ...project.threads.map((thread) => mark(thread, `${thread.state}${thread.snoozed ? "z" : ""}`))
       ]).join(",");
       const revision = `${store.revision}:${live}`;
       if (known === revision) return json(200, { revision, unchanged: true });
@@ -512,8 +532,15 @@ async function handle(request, store, runtime) {
         return json(201, { thread });
       }
       const title = stringField(input, "title");
-      if (title !== void 0) store.renameThread(projectId, threadId, title);
+      if (title !== void 0) await runtime.renameThread(projectId, threadId, title);
       if (typeof input.resolved === "boolean") store.setResolved(projectId, threadId, input.resolved);
+      if (input.remindDays !== void 0) {
+        const days = input.remindDays;
+        if (typeof days !== "number" || !Number.isFinite(days) || days < 0 || days > MAX_REMIND_DAYS) {
+          throw new ProjectError("invalid", `"remindDays" must be a number from 0 to ${MAX_REMIND_DAYS}; 0 cancels the reminder`);
+        }
+        store.setReminder(projectId, threadId, days === 0 ? void 0 : Date.now() + days * 864e5);
+      }
       const message = stringField(input, "message");
       if (message !== void 0 && message.trim() !== "") await runtime.messageThread(projectId, threadId, message, { kind: "user" });
       return json(200, { thread: store.thread(projectId, threadId) });
@@ -545,7 +572,8 @@ async function handle(request, store, runtime) {
           status: 200,
           headers: {
             "content-type": "application/octet-stream",
-            "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name2)}`,
+            // An ASCII fallback first, then the real name: some clients ignore one form or the other.
+            "content-disposition": `attachment; filename="${name2.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name2).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`,
             "x-content-type-options": "nosniff",
             "cache-control": "no-store"
           }
@@ -583,7 +611,9 @@ How a project works:
 - You start threads with project_thread_start and talk to them with project_thread_message. Threads report back with their state and a summary; a report arrives here as a message from that thread.
 - Answer short questions yourself. Start a thread for anything that takes real work: a change, an investigation, a document. Give one thread one goal, and write its brief so that it stands on its own: the goal, what is already known, and what done looks like. The thread does not see this conversation.
 - Check project_thread_list before starting a thread, so that follow-up work goes to the thread that already has the context.
-- When a thread reports, tell the person the outcome in one or two sentences. Do not answer a thread's report unless it asks for something or you need to redirect it.
+- When a thread reports, tell the person the outcome in one or two sentences, and name any file it delivered. Do not answer a thread's report unless it asks for something or you need to redirect it.
+- Read a thread's brief and earlier reports with project_thread_read. Fix a title that no longer names the thread's goal with project_thread_rename.
+- Resolve a thread with project_thread_resolve only when nothing is left for it or the person to do. A resolved thread is hidden from the person's list; a later report or message reopens it. When you are not sure, leave it open.
 - Thread states: working, blocked (waiting on the person or on you), review_ready (delivered, waiting for review), done, failed.`;
 var THREAD_POLICY = `You are working in a thread of a project. A thread is one piece of work with its own session; the coordinator or the person started it with the brief in your first message.
 
@@ -591,7 +621,10 @@ How to work:
 - Do the work in the project's working directory. Keep going until the work is done or you are blocked on a person.
 - Keep your progress visible with project_checklist: post the steps when you start and update them as each one completes.
 - Before you stop, call project_report once with your state and a short summary that leads with the outcome: review_ready when you delivered something to review, done when nothing is left, blocked when you need an answer (say exactly what you need), failed when you could not do it. The coordinator and the person see that report; they do not see the rest of this session unless they open it.
-- Use project_message_coordinator only for something the coordinator must act on now, such as work that belongs in another thread.`;
+- Name every file you deliver in the report's "files", after copying it into the shared folder with project_file_save, so the person gets a download link.
+- Use project_message_coordinator only for something the coordinator must act on now, such as work that belongs in another thread.
+- You can see the project's other threads with project_thread_list and project_thread_read. Message another thread with project_thread_message only when your work depends on its work, or its work depends on yours.
+- If your goal changes or narrows so that the title no longer says what this thread is doing, rename it with project_thread_rename.`;
 var SHARED_POLICY = `Shared memory: the project has a memory folder of markdown documents that every session of the project reads and writes, with MEMORY.md as its index. Its current index is given to you as runtime context. Read a document with project_memory_read before relying on it. When you learn something a later thread would otherwise have to ask the person again (a decision, a preference, where something lives), save it with project_memory_write in the same turn: one document per subject, updated in place, and one index line pointing to it. Do not save what the repository already records or what only matters to this thread.
 
 Shared files: the project has a shared folder for files the person or another thread should receive. You can read it directly. It is outside the working directory, so do not write into it yourself: write the file in the working directory and copy it in with project_file_save. Keep scratch work out of it.`;
@@ -644,8 +677,10 @@ Brief:
 ${brief}`;
 }
 function reportNotice(thread) {
+  const files = thread.files === void 0 || thread.files.length === 0 ? "" : `
+Delivered in the shared folder: ${thread.files.join(", ")}`;
   return `Thread ${thread.id} "${thread.title}" reported state ${thread.state}:
-${thread.summary}`;
+${thread.summary}${files}`;
 }
 var REPORT_REMINDER = "You are about to stop without reporting. Call project_report now with your state (review_ready, done, blocked or failed) and a short summary that leads with the outcome. If you are still working, continue instead.";
 
@@ -764,10 +799,18 @@ var ProjectRuntime = class {
   async messageThread(projectId, threadId, text2, sender) {
     const thread = this.store.thread(projectId, threadId);
     if (text2.trim() === "") throw new ProjectError("invalid", "the message is empty");
+    let prefix = "";
+    if (sender.kind === "agent") {
+      if (sender.agent.id === thread.sessionId) throw new ProjectError("invalid", "a thread cannot message itself");
+      const from = this.store.roleOf(sender.agent.id);
+      prefix = from?.role === "thread" ? `Thread ${from.thread.id} "${from.thread.title}" of this project sent a message:
+` : "The project coordinator sent a message:\n";
+    }
     const agent = await this.agentOf(thread.sessionId);
-    const prefix = sender.kind === "agent" ? "The project coordinator sent a message:\n" : "";
     const id = await this.deliver(agent, `${prefix}${text2}`, sender, "steer");
     if (thread.state !== "working") this.store.setState(projectId, threadId, "working");
+    if (thread.resolved) this.store.setResolved(projectId, threadId, false);
+    if (thread.remindAt !== void 0) this.store.setReminder(projectId, threadId, void 0);
     return id;
   }
   /**
@@ -797,6 +840,21 @@ var ProjectRuntime = class {
         this.ctx.logger.warn(`dsh-projects: coordinator of "${projectId}" did not receive the report of ${threadId}: ${String(error)}`);
       }
     }
+    return thread;
+  }
+  /**
+   * Rename a thread and the Session that runs it.
+   * @returns the stored thread.
+   */
+  async renameThread(projectId, threadId, title) {
+    const thread = this.store.renameThread(projectId, threadId, title);
+    try {
+      const agent = await this.agentOf(thread.sessionId);
+      this.ctx.get("sessionTitle")?.rename(agent.session, thread.title);
+    } catch (error) {
+      this.ctx.logger.warn(`dsh-projects: session of ${threadId} was not renamed: ${String(error)}`);
+    }
+    this.ctx.emit("dsh-projects/roles-changed");
     return thread;
   }
   /** Wire turn tracking: a thread that works again is `working`, and one that stops silently is asked to report. */
@@ -831,8 +889,9 @@ var ProjectRuntime = class {
 import { defineTool, ToolArgsError, ToolContextUnavailableError } from "@deepseek-ai/dsh-tools";
 import { AgentToolRegistry } from "@deepseek-ai/dsh-tools/pipeline";
 var SHARED_TOOLS = ["project_memory_read", "project_memory_write", "project_file_save"];
-var COORDINATOR_TOOLS = ["project_thread_start", "project_thread_message", "project_thread_list", ...SHARED_TOOLS];
-var THREAD_TOOLS = ["project_report", "project_checklist", "project_message_coordinator", ...SHARED_TOOLS];
+var BOTH_ROLES = ["project_thread_message", "project_thread_list", "project_thread_read", "project_thread_rename", ...SHARED_TOOLS];
+var COORDINATOR_TOOLS = ["project_thread_start", "project_thread_resolve", ...BOTH_ROLES];
+var THREAD_TOOLS = ["project_report", "project_checklist", "project_message_coordinator", ...BOTH_ROLES];
 var REPORT_STATES = THREAD_STATES.filter((state) => state !== "working");
 var text = (value) => [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
 function threadView(thread, running) {
@@ -843,6 +902,7 @@ function threadView(thread, running) {
     running,
     resolved: thread.resolved,
     summary: thread.summary,
+    files: [...thread.files ?? []],
     checklist: thread.checklist.map((item) => `[${item.status === "completed" ? "x" : item.status === "in_progress" ? "~" : " "}] ${item.content}`),
     session_id: thread.sessionId
   };
@@ -883,7 +943,7 @@ function registerTools(ctx, store, runtime) {
   ctx.effect(() => tools.register(defineTool({
     name: "project_thread_message",
     host: "independent",
-    description: "Send a message to an existing thread of this project, to add follow-up work, answer its question or redirect it. A running thread reads it at its next step; an idle thread starts working again. Does not wait for a reply.",
+    description: "Send a message to an existing thread of this project, to add follow-up work, answer its question or redirect it. From a thread, use it only when your work and that thread's work depend on each other. A running thread reads it at its next step; an idle thread starts working again, and a resolved one is reopened. Does not wait for a reply.",
     parameters: {
       thread_id: { type: "string", required: true, description: 'Thread handle such as "t2", from project_thread_list.' },
       message: { type: "string", required: true, description: "The message, self-contained." }
@@ -911,12 +971,68 @@ function registerTools(ctx, store, runtime) {
     })
   })), "dsh-projects.project_thread_list");
   ctx.effect(() => tools.register(defineTool({
+    name: "project_thread_read",
+    host: "independent",
+    description: "Read one thread of this project: its brief, state, checklist and every report it has made, oldest first.",
+    parameters: {
+      thread_id: { type: "string", required: true, description: 'Thread handle such as "t2", from project_thread_list.' }
+    },
+    output: json2,
+    execute: (args, exec) => guarded(() => {
+      const role = roleOf(exec.agent, "project_thread_read");
+      const thread = store.thread(role.project.id, args.thread_id);
+      return {
+        ...threadView(thread, runtime.isRunning(thread.sessionId)),
+        brief: thread.brief,
+        started_by: thread.startedBy,
+        reports: thread.reports.map((report) => ({ at: new Date(report.at).toISOString(), state: report.state, summary: report.summary, files: [...report.files ?? []] }))
+      };
+    })
+  })), "dsh-projects.project_thread_read");
+  ctx.effect(() => tools.register(defineTool({
+    name: "project_thread_rename",
+    host: "independent",
+    description: "Set a thread's title, the name the person sees in the project's thread list. Rename when the goal changed or narrowed and the title no longer says what the thread is working on. A thread renames itself; the coordinator names the thread.",
+    parameters: {
+      title: { type: "string", required: true, description: "Three to six words naming the goal, verb first." },
+      thread_id: { type: "string", description: 'Thread handle such as "t2". Required for the coordinator; a thread leaves it out.' }
+    },
+    output: json2,
+    execute: (args, exec) => guarded(async () => {
+      const role = roleOf(exec.agent, "project_thread_rename");
+      if (role.role === "thread" && args.thread_id !== void 0 && args.thread_id !== role.thread.id) {
+        throw new ToolArgsError(["a thread can only rename itself"]);
+      }
+      const threadId = role.role === "thread" ? role.thread.id : args.thread_id;
+      if (threadId === void 0) throw new ToolArgsError(["thread_id is required"]);
+      const thread = await runtime.renameThread(role.project.id, threadId, args.title);
+      return { thread_id: thread.id, title: thread.title };
+    })
+  })), "dsh-projects.project_thread_rename");
+  ctx.effect(() => tools.register(defineTool({
+    name: "project_thread_resolve",
+    host: "independent",
+    description: "Resolve a thread, or reopen it. A resolved thread is hidden from the person's list. Resolve only when nothing is left for the thread or the person to do; a thread waiting on a review or an answer stays open.",
+    parameters: {
+      thread_id: { type: "string", required: true, description: 'Thread handle such as "t2", from project_thread_list.' },
+      resolved: { type: "boolean", required: true, description: "true resolves, false reopens." }
+    },
+    output: json2,
+    execute: (args, exec) => guarded(() => {
+      const role = roleOf(exec.agent, "project_thread_resolve");
+      if (role.role !== "coordinator") throw new ToolContextUnavailableError("project_thread_resolve is only available to the coordinator");
+      const thread = store.setResolved(role.project.id, args.thread_id, args.resolved);
+      return { thread_id: thread.id, resolved: thread.resolved };
+    })
+  })), "dsh-projects.project_thread_resolve");
+  ctx.effect(() => tools.register(defineTool({
     name: "project_report",
     host: "independent",
     description: "Report this thread's state and a short summary to the project. Call it once before you stop. The coordinator and the person read this report instead of the whole session, so lead with the outcome and name any file you delivered.",
     parameters: {
       state: { type: "string", required: true, enum: [...REPORT_STATES], description: "review_ready (delivered, waiting for review) | done (nothing left) | blocked (need an answer) | failed (could not do it)." },
-      summary: { type: "string", required: true, description: "One to four sentences. For blocked, say exactly what you need and from whom." }
+      summary: { type: "string", required: true, description: "One to four sentences. For blocked, say exactly what you need and from whom." },
+      files: { type: "array", items: { type: "string" }, description: "Paths in the shared folder of the files this report delivers, as project_file_save returned them. The person gets a download link for each." }
     },
     output: json2,
     presentCall: (args) => ({ card: "generic", kind: "other", title: "Report to project", rawInput: args.state, content: text(args.summary) }),

@@ -10,7 +10,9 @@ How a project works:
 - You start threads with project_thread_start and talk to them with project_thread_message. Threads report back with their state and a summary; a report arrives here as a message from that thread.
 - Answer short questions yourself. Start a thread for anything that takes real work: a change, an investigation, a document. Give one thread one goal, and write its brief so that it stands on its own: the goal, what is already known, and what done looks like. The thread does not see this conversation.
 - Check project_thread_list before starting a thread, so that follow-up work goes to the thread that already has the context.
-- When a thread reports, tell the person the outcome in one or two sentences. Do not answer a thread's report unless it asks for something or you need to redirect it.
+- When a thread reports, tell the person the outcome in one or two sentences, and name any file it delivered. Do not answer a thread's report unless it asks for something or you need to redirect it.
+- Read a thread's brief and earlier reports with project_thread_read. Fix a title that no longer names the thread's goal with project_thread_rename.
+- Resolve a thread with project_thread_resolve only when nothing is left for it or the person to do. A resolved thread is hidden from the person's list; a later report or message reopens it. When you are not sure, leave it open.
 - Thread states: working, blocked (waiting on the person or on you), review_ready (delivered, waiting for review), done, failed.`
 
 const THREAD_POLICY = `You are working in a thread of a project. A thread is one piece of work with its own session; the coordinator or the person started it with the brief in your first message.
@@ -19,7 +21,10 @@ How to work:
 - Do the work in the project's working directory. Keep going until the work is done or you are blocked on a person.
 - Keep your progress visible with project_checklist: post the steps when you start and update them as each one completes.
 - Before you stop, call project_report once with your state and a short summary that leads with the outcome: review_ready when you delivered something to review, done when nothing is left, blocked when you need an answer (say exactly what you need), failed when you could not do it. The coordinator and the person see that report; they do not see the rest of this session unless they open it.
-- Use project_message_coordinator only for something the coordinator must act on now, such as work that belongs in another thread.`
+- Name every file you deliver in the report's "files", after copying it into the shared folder with project_file_save, so the person gets a download link.
+- Use project_message_coordinator only for something the coordinator must act on now, such as work that belongs in another thread.
+- You can see the project's other threads with project_thread_list and project_thread_read. Message another thread with project_thread_message only when your work depends on its work, or its work depends on yours.
+- If your goal changes or narrows so that the title no longer says what this thread is doing, rename it with project_thread_rename.`
 
 const SHARED_POLICY = `Shared memory: the project has a memory folder of markdown documents that every session of the project reads and writes, with MEMORY.md as its index. Its current index is given to you as runtime context. Read a document with project_memory_read before relying on it. When you learn something a later thread would otherwise have to ask the person again (a decision, a preference, where something lives), save it with project_memory_write in the same turn: one document per subject, updated in place, and one index line pointing to it. Do not save what the repository already records or what only matters to this thread.
 
@@ -73,7 +78,8 @@ export function threadBrief(project: ProjectRecord, title: string, brief: string
 
 /** What the coordinator reads when a thread reports. */
 export function reportNotice(thread: ThreadRecord): string {
-  return `Thread ${thread.id} "${thread.title}" reported state ${thread.state}:\n${thread.summary}`
+  const files = thread.files === undefined || thread.files.length === 0 ? '' : `\nDelivered in the shared folder: ${thread.files.join(', ')}`
+  return `Thread ${thread.id} "${thread.title}" reported state ${thread.state}:\n${thread.summary}${files}`
 }
 
 /** Sent once per turn to a thread that is about to stop without having reported. */

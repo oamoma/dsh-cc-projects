@@ -25,6 +25,7 @@ function setup() {
       running.add(thread.sessionId)
       return thread
     },
+    renameThread: async (projectId, threadId, title) => store.renameThread(projectId, threadId, title),
     messageThread: async (_projectId, threadId, text) => { sent.push(`${threadId}:${text}`); return 'm1' },
     messageCoordinator: async (projectId, text) => {
       sent.push(`coordinator:${text}`)
@@ -98,4 +99,26 @@ test('memory and files round-trip, and files are served as downloads', async () 
   assert.deepEqual(download.body, page)
   assert.equal((await call('GET', '/projects/demo/files/raw?path=..%2Fproject.json')).status, 400)
   assert.equal((await call('DELETE', '/projects/demo/files/raw?path=docs%2Fpage.html')).status, 200)
+})
+
+test('a thread is renamed, set aside with a reminder and brought back', async () => {
+  const { call } = setup()
+  const id = (await call('POST', '/projects', { name: 'Site' })).body.project.id as string
+  await call('POST', `/projects/${id}/threads`, { title: 'Fix export', brief: 'do it' })
+  assert.equal((await call('POST', `/projects/${id}/threads/t1`, { title: 'Fix CSV export' })).body.thread.title, 'Fix CSV export')
+  assert.equal((await call('POST', `/projects/${id}/threads/t1`, { remindDays: 3 })).status, 200)
+  const snoozed = (await call('GET', '/state')).body.projects[0].threads[0]
+  assert.equal(snoozed.snoozed, true)
+  assert.ok(snoozed.remindAt > Date.now() + 2 * 86_400_000)
+  for (const bad of [-1, 31, 'soon']) assert.equal((await call('POST', `/projects/${id}/threads/t1`, { remindDays: bad })).status, 400)
+  await call('POST', `/projects/${id}/threads/t1`, { remindDays: 0 })
+  assert.equal((await call('GET', '/state')).body.projects[0].threads[0].snoozed, false)
+  // A reminder that has passed puts the thread back, and the revision changes so the panel notices.
+  await call('POST', `/projects/${id}/threads/t1`, { remindDays: 20 / 86_400_000 })
+  const before = (await call('GET', '/state')).body
+  assert.equal(before.projects[0].threads[0].snoozed, true)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  const after = (await call('GET', `/state?revision=${encodeURIComponent(before.revision)}`)).body
+  assert.equal(after.unchanged, undefined)
+  assert.equal(after.projects[0].threads[0].snoozed, false)
 })

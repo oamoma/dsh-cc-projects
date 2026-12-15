@@ -14,6 +14,11 @@ export interface ThreadView {
   readonly summary: string
   readonly checklist: readonly { readonly content: string; readonly status: CheckState }[]
   readonly resolved: boolean
+  /** Shared-folder paths the latest report delivered. */
+  readonly files?: readonly string[]
+  readonly remindAt?: number
+  /** Set aside: the reminder time has not passed yet. */
+  readonly snoozed: boolean
   readonly running: boolean
   readonly waiting: Waiting
   readonly createdAt: number
@@ -69,7 +74,7 @@ export const api = {
     call<{ sessionId: string }>('POST', `${project(id)}/coordinator`, message === undefined ? { title } : { title, message }),
   startThread: (id: string, input: { title: string; brief: string }) =>
     call<{ thread: ThreadView }>('POST', `${project(id)}/threads`, input),
-  updateThread: (id: string, threadId: string, patch: { resolved?: boolean; message?: string }) =>
+  updateThread: (id: string, threadId: string, patch: { title?: string; resolved?: boolean; message?: string; remindDays?: number }) =>
     call<unknown>('POST', `${project(id)}/threads/${encodeURIComponent(threadId)}`, patch),
   memoryList: (id: string) => call<{ documents: FileEntry[] }>('GET', `${project(id)}/memory`),
   memoryRead: (id: string, path: string) => call<{ content: string }>('GET', `${project(id)}/memory/doc${query(path)}`),

@@ -51,6 +51,8 @@ function relativeTime(at: number, t: T): string {
   return format.format(Math.round(hours / 24), 'day')
 }
 
+const baseName = (path: string): string => path.split('/').at(-1) ?? path
+
 function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
@@ -58,8 +60,10 @@ function formatBytes(size: number): string {
 }
 
 /** A thread needs the person when it says so, when it stopped silently, or when its session waits on an approval or answer. */
-const needsAttention = (thread: ThreadView): boolean =>
-  thread.waiting !== null || thread.state === 'blocked' || thread.state === 'review_ready' || thread.state === 'failed' || thread.state === 'stopped'
+const needsAttention = (thread: ThreadView): boolean => !thread.snoozed && (
+  thread.waiting !== null || thread.state === 'blocked' || thread.state === 'review_ready' || thread.state === 'failed' || thread.state === 'stopped')
+
+const REMIND_DAYS = [1, 3, 7] as const
 
 function StateBadge({ state, running, waiting, t }: { state: ThreadState; running: boolean; waiting: Waiting; t: T }) {
   if (waiting !== null) return <span className="dshp-badge dshp-badge-blocked">{t(`waiting.${waiting}`)}</span>
@@ -116,6 +120,11 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
 }) {
   const [replying, setReplying] = useState(false)
   const [reply, setReply] = useState('')
+  const [renaming, setRenaming] = useState(false)
+  const [title, setTitle] = useState(thread.title)
+  const [snoozing, setSnoozing] = useState(false)
+  const update = (patch: Parameters<Api['updateThread']>[2]): Promise<boolean> =>
+    run(() => api.updateThread(project.id, thread.id, patch).then(() => undefined))
   const completed = thread.checklist.filter(item => item.status === 'completed').length
   const send = (): void => {
     void run(async () => {
@@ -128,12 +137,33 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
     <article className="dshp-card dshp-thread">
       <header className="dshp-thread-head">
         <StateBadge state={thread.state} running={thread.running} waiting={thread.waiting} t={t} />
-        <h4 className="dshp-thread-title">{thread.title}</h4>
+        {renaming ? (
+          <form className="dshp-grow" onSubmit={(event) => { event.preventDefault(); void update({ title }).then((ok) => { if (ok) setRenaming(false) }) }}>
+            <input
+              className="dshp-input" autoFocus value={title} aria-label={t('thread.title')}
+              onChange={(event) => { setTitle(event.target.value) }}
+              onKeyDown={(event) => { if (event.key === 'Escape') setRenaming(false) }}
+              onBlur={() => { setRenaming(false) }}
+            />
+          </form>
+        ) : (
+          <h4 className="dshp-thread-title" title={t('thread.rename')} onDoubleClick={() => { setTitle(thread.title); setRenaming(true) }}>{thread.title}</h4>
+        )}
+        {thread.snoozed && thread.remindAt !== undefined ? (
+          <span className="dshp-badge dshp-badge-snoozed">{t('thread.snoozed')} · {relativeTime(thread.remindAt, t)}</span>
+        ) : null}
         <span className="dshp-meta">{thread.id} · {t(thread.startedBy === 'coordinator' ? 'thread.by.coordinator' : 'thread.by.user')} · {relativeTime(thread.updatedAt, t)}</span>
       </header>
       <p className={thread.summary === '' ? 'dshp-summary dshp-muted' : 'dshp-summary'}>
         {thread.summary === '' ? t('thread.nosummary') : thread.summary}
       </p>
+      {thread.files !== undefined && thread.files.length > 0 ? (
+        <ul className="dshp-outputs" aria-label={t('thread.files')}>
+          {thread.files.map(path => (
+            <li key={path}><a className="dshp-output dshp-mono" href={api.fileUrl(project.id, path)} download={baseName(path)}>{path}</a></li>
+          ))}
+        </ul>
+      ) : null}
       {thread.checklist.length > 0 ? (
         <div className="dshp-checklist">
           <div className="dshp-progress" role="progressbar" aria-valuemin={0} aria-valuemax={thread.checklist.length} aria-valuenow={completed}>
@@ -165,10 +195,23 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
         <footer className="dshp-row">
           <button type="button" className="dshp-button" onClick={() => { openSession(thread.sessionId) }}>{t('thread.open')}</button>
           <button type="button" className="dshp-button" onClick={() => { setReplying(true) }}>{t('thread.reply')}</button>
-          <button
-            type="button" className="dshp-button dshp-button-quiet"
-            onClick={() => { void run(() => api.updateThread(project.id, thread.id, { resolved: !thread.resolved }).then(() => undefined)) }}
-          >
+          <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { setTitle(thread.title); setRenaming(true) }}>{t('thread.rename')}</button>
+          <span className="dshp-grow" />
+          {thread.resolved ? null : thread.snoozed ? (
+            <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { void update({ remindDays: 0 }) }}>{t('thread.unsnooze')}</button>
+          ) : snoozing ? (
+            <span className="dshp-row" role="group" aria-label={t('thread.snooze')}>
+              {REMIND_DAYS.map(days => (
+                <button key={days} type="button" className="dshp-button" onClick={() => { void update({ remindDays: days }).then(() => { setSnoozing(false) }) }}>
+                  {t(`thread.snooze.${days}`)}
+                </button>
+              ))}
+              <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { setSnoozing(false) }}>{t('form.cancel')}</button>
+            </span>
+          ) : (
+            <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { setSnoozing(true) }}>{t('thread.snooze')}</button>
+          )}
+          <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { void update({ resolved: !thread.resolved }) }}>
             {t(thread.resolved ? 'thread.reopen' : 'thread.resolve')}
           </button>
         </footer>
@@ -187,8 +230,9 @@ function ThreadsTab({ project, t, api, run, openSession }: { project: ProjectVie
     const newest = (a: ThreadView, b: ThreadView): number => b.updatedAt - a.updatedAt
     return [
       { key: 'group.attention' as const, threads: open.filter(needsAttention).sort(newest) },
-      { key: 'group.working' as const, threads: open.filter(thread => thread.state === 'working' && !needsAttention(thread)).sort(newest) },
-      { key: 'group.done' as const, threads: open.filter(thread => thread.state === 'done').sort(newest) },
+      { key: 'group.working' as const, threads: open.filter(thread => !thread.snoozed && thread.state === 'working' && !needsAttention(thread)).sort(newest) },
+      { key: 'group.snoozed' as const, threads: open.filter(thread => thread.snoozed).sort(newest) },
+      { key: 'group.done' as const, threads: open.filter(thread => !thread.snoozed && thread.state === 'done').sort(newest) },
       { key: 'group.resolved' as const, threads: project.threads.filter(thread => thread.resolved).sort(newest) },
     ].filter(group => group.threads.length > 0)
   }, [project.threads])
@@ -350,7 +394,7 @@ function FilesTab({ project, t, api, run, stamp }: { project: ProjectView; t: T;
             <li key={file.path} className="dshp-file">
               <span className="dshp-mono dshp-grow">{file.path}</span>
               <span className="dshp-meta">{formatBytes(file.size)} · {relativeTime(file.updatedAt, t)}</span>
-              <a className="dshp-button" href={api.fileUrl(project.id, file.path)} download>{t('files.download')}</a>
+              <a className="dshp-button" href={api.fileUrl(project.id, file.path)} download={baseName(file.path)}>{t('files.download')}</a>
               <button
                 type="button" className="dshp-button dshp-button-quiet"
                 onClick={() => { void run(async () => { await api.fileDelete(project.id, file.path); await reload() }) }}
