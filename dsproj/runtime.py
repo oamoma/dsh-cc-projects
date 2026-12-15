@@ -100,6 +100,13 @@ class Runtime:
             self._running.add(session.id)
         try:
             return self._turn(session)
+        except Exception as e:  # one failing session must not stop the others
+            msg = f"(turn failed: {type(e).__name__}: {e})"
+            session.post("system", msg)
+            if not session.is_coordinator:
+                session.update_meta(state="failed")
+            self._emit("error", session, {"text": msg})
+            return TurnResult(session.id, msg, 0)
         finally:
             with self._guard:
                 self._running.discard(session.id)

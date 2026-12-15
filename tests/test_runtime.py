@@ -159,3 +159,18 @@ def test_cli_smoke(tmp_path, monkeypatch, capsys):
     cli.main(["memory", "my-proj"])
     out = capsys.readouterr().out
     assert "created project my-proj" in out and "be brief" in out and "/MEMORY.md" in out
+
+
+def test_llm_error_is_reported_not_raised(project):
+    class Boom:
+        def complete(self, *a, **k):
+            raise RuntimeError("api down")
+
+    t = project.create_thread("T")
+    t.deliver("relay", "go", sender="coordinator")
+    rt = Runtime(project, Boom())
+    rt.send_user_message(project.coordinator, "hi")
+    res = rt.run_until_idle()
+    assert len(res) == 2
+    assert t.state == "failed"
+    assert "api down" in project.coordinator.transcript()[-1]["text"]

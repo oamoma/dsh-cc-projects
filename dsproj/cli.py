@@ -35,6 +35,8 @@ def _make_runtime(project: Project, args) -> Runtime:
             print(f"{tag} {YELLOW}{data['name']}{RESET} {DIM}{(data['arguments'] or '')[:200]}{RESET}")
         elif kind == "tool_call":
             print(f"{tag} {DIM}{data['name']}{RESET}")
+        elif kind == "error":
+            print(f"{tag} {YELLOW}{data['text']}{RESET}")
         elif kind == "compacted":
             print(f"{tag} {DIM}context compacted ({data['removed']} messages summarized){RESET}")
 
