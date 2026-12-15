@@ -26,6 +26,8 @@ function setup() {
       return thread
     },
     renameThread: async (projectId, threadId, title) => store.renameThread(projectId, threadId, title),
+    stopSession: (sessionId) => running.delete(sessionId),
+    stopProject: projectId => store.get(projectId).threads.filter(thread => running.delete(thread.sessionId)).length,
     messageThread: async (_projectId, threadId, text) => { sent.push(`${threadId}:${text}`); return 'm1' },
     messageCoordinator: async (projectId, text) => {
       sent.push(`coordinator:${text}`)
@@ -121,4 +123,17 @@ test('a thread is renamed, set aside with a reminder and brought back', async ()
   const after = (await call('GET', `/state?revision=${encodeURIComponent(before.revision)}`)).body
   assert.equal(after.unchanged, undefined)
   assert.equal(after.projects[0].threads[0].snoozed, false)
+})
+
+test('stopping a thread and deleting a project stop the sessions that are running', async () => {
+  const { call, running } = setup()
+  const id = (await call('POST', '/projects', { name: 'Site' })).body.project.id as string
+  await call('POST', `/projects/${id}/threads`, { title: 'One', brief: 'do it' })
+  await call('POST', `/projects/${id}/threads`, { title: 'Two', brief: 'do it' })
+  assert.equal(running.size, 2)
+  await call('POST', `/projects/${id}/threads/t1`, { stop: true })
+  assert.equal(running.size, 1)
+  const deleted = (await call('DELETE', `/projects/${id}`)).body
+  assert.deepEqual(deleted, { deleted: true, stopped: 1 })
+  assert.equal(running.size, 0)
 })

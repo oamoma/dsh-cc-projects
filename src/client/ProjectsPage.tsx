@@ -123,6 +123,9 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
   const [renaming, setRenaming] = useState(false)
   const [title, setTitle] = useState(thread.title)
   const [snoozing, setSnoozing] = useState(false)
+  // Resolved threads are put away: one line each until the person opens one.
+  const [open, setOpen] = useState(!thread.resolved)
+  const [full, setFull] = useState(false)
   const update = (patch: Parameters<Api['updateThread']>[2]): Promise<boolean> =>
     run(() => api.updateThread(project.id, thread.id, patch).then(() => undefined))
   const completed = thread.checklist.filter(item => item.status === 'completed').length
@@ -134,8 +137,9 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
     })
   }
   return (
-    <article className="dshp-card dshp-thread">
+    <article className={open ? 'dshp-card dshp-thread' : 'dshp-card dshp-thread dshp-thread-closed'}>
       <header className="dshp-thread-head">
+        <button type="button" className="dshp-fold" aria-expanded={open} aria-label={t(open ? 'thread.collapse' : 'thread.expand')} onClick={() => { setOpen(!open) }}>{open ? '▾' : '▸'}</button>
         <StateBadge state={thread.state} running={thread.running} waiting={thread.waiting} t={t} />
         {renaming ? (
           <form className="dshp-grow" onSubmit={(event) => { event.preventDefault(); void update({ title }).then((ok) => { if (ok) setRenaming(false) }) }}>
@@ -154,7 +158,12 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
         ) : null}
         <span className="dshp-meta">{thread.id} · {t(thread.startedBy === 'coordinator' ? 'thread.by.coordinator' : 'thread.by.user')} · {relativeTime(thread.updatedAt, t)}</span>
       </header>
-      <p className={thread.summary === '' ? 'dshp-summary dshp-muted' : 'dshp-summary'}>
+      {open ? (<>
+      <p
+        className={`dshp-summary${thread.summary === '' ? ' dshp-muted' : ''}${full ? '' : ' dshp-clamp'}`}
+        title={full ? undefined : t('thread.expand')}
+        onClick={() => { setFull(!full) }}
+      >
         {thread.summary === '' ? t('thread.nosummary') : thread.summary}
       </p>
       {thread.files !== undefined && thread.files.length > 0 ? (
@@ -194,6 +203,12 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
       ) : (
         <footer className="dshp-row">
           <button type="button" className="dshp-button" onClick={() => { openSession(thread.sessionId) }}>{t('thread.open')}</button>
+          {thread.running ? (
+            <button type="button" className="dshp-button" onClick={() => { void update({ stop: true }) }}>{t('thread.stop')}</button>
+          ) : null}
+          {thread.state === 'stopped' ? (
+            <button type="button" className="dshp-button dshp-button-primary" onClick={() => { void update({ message: t('thread.resume.message') }) }}>{t('thread.resume')}</button>
+          ) : null}
           <button type="button" className="dshp-button" onClick={() => { setReplying(true) }}>{t('thread.reply')}</button>
           <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { setTitle(thread.title); setRenaming(true) }}>{t('thread.rename')}</button>
           <span className="dshp-grow" />
@@ -216,6 +231,7 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
           </button>
         </footer>
       )}
+      </>) : null}
     </article>
   )
 }

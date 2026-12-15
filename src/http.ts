@@ -24,6 +24,8 @@ export interface ApiRuntime {
   ensureCoordinator(projectId: string, title?: string): Promise<string>
   startThread(projectId: string, input: { title: string; brief: string }, sender: { kind: 'user' }): Promise<ThreadRecord>
   renameThread(projectId: string, threadId: string, title: string): Promise<ThreadRecord>
+  stopSession(sessionId: string): boolean
+  stopProject(projectId: string): number
   messageThread(projectId: string, threadId: string, text: string, sender: { kind: 'user' }): Promise<string>
   messageCoordinator(projectId: string, text: string, sender: { kind: 'user' }, prefix?: string, title?: string): Promise<{ messageId: string; sessionId: string }>
 }
@@ -120,8 +122,10 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
     const section = parts[2]
     if (section === undefined) {
       if (method === 'DELETE') {
+        // A deleted project's sessions lose their role and tools, so work in flight is stopped first.
+        const stopped = runtime.stopProject(projectId)
         store.remove(projectId)
-        return json(200, { deleted: true })
+        return json(200, { deleted: true, stopped })
       }
       if (method !== 'POST') return failure(405, 'method_not_allowed', 'use POST or DELETE')
       const input = await body(request)
@@ -150,6 +154,7 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
         return json(201, { thread })
       }
       const title = stringField(input, 'title')
+      if (input.stop === true) runtime.stopSession(store.thread(projectId, threadId).sessionId)
       if (title !== undefined) await runtime.renameThread(projectId, threadId, title)
       if (typeof input.resolved === 'boolean') store.setResolved(projectId, threadId, input.resolved)
       if (input.remindDays !== undefined) {

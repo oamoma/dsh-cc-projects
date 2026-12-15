@@ -191,6 +191,25 @@ export class ProjectRuntime {
     return thread
   }
 
+  /** Cancel a Session's running turn, if it has one. Its pending messages stay queued. */
+  stopSession(sessionId: string): boolean {
+    if (!this.isRunning(sessionId)) return false
+    try {
+      this.ctx.sessionController.cancel({ sessionId: asSessionId(sessionId) })
+      return true
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`dsh-projects: session ${sessionId} was not stopped: ${String(error)}`)
+      return false
+    }
+  }
+
+  /** Stop every running Session of a project, as when the project is deleted. */
+  stopProject(projectId: string): number {
+    const project = this.store.get(projectId)
+    const sessions = [...(project.coordinatorSessionId === undefined ? [] : [project.coordinatorSessionId]), ...project.threads.map(thread => thread.sessionId)]
+    return sessions.filter(sessionId => this.stopSession(sessionId)).length
+  }
+
   /**
    * Rename a thread and the Session that runs it.
    * @returns the stored thread.
