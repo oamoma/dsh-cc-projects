@@ -8,7 +8,7 @@
  *   <projectId>/files/         files shared by every thread of the project
  */
 import { randomBytes } from 'node:crypto'
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path'
 
 export const THREAD_STATES = ['working', 'blocked', 'review_ready', 'done', 'failed'] as const
@@ -154,8 +154,26 @@ function listTree(base: string): FileEntry[] {
   return out
 }
 
+/** One line of the project conversation: what the person, the coordinator and the threads said to each other. */
+export interface ChatEntry {
+  /** Position in the conversation, from 1. */
+  readonly seq: number
+  readonly at: number
+  readonly role: 'user' | 'coordinator' | 'thread'
+  readonly text: string
+  /** For a thread's line: which thread, and for a report the state it reported and the files it delivered. */
+  readonly threadId?: string
+  readonly threadTitle?: string
+  readonly state?: ThreadState
+  readonly files?: readonly string[]
+}
+
+/** Longest text kept for one line of the conversation. */
+const CHAT_TEXT_LIMIT = 32 * 1024
+
 export class ProjectStore {
   readonly root: string
+  private readonly chats = new Map<string, ChatEntry[]>()
   private readonly projects = new Map<string, ProjectRecord>()
   private readonly bySession = new Map<string, { projectId: string; threadId?: string }>()
   private readonly listeners = new Set<() => void>()
@@ -228,6 +246,53 @@ export class ProjectStore {
   memoryDir(id: string): string { return join(this.root, id, 'memory') }
   filesDir(id: string): string { return join(this.root, id, 'files') }
   /** Where the worktrees of isolated threads live, one folder per thread. */
+  private chatFile(id: string): string { return join(this.root, id, 'chat.jsonl') }
+
+  private chat(projectId: string): ChatEntry[] {
+    this.get(projectId)
+    let entries = this.chats.get(projectId)
+    if (entries !== undefined) return entries
+    entries = []
+    let raw = ''
+    try { raw = readFileSync(this.chatFile(projectId), 'utf8') } catch { /* no conversation yet */ }
+    for (const line of raw.split('\n')) {
+      if (line === '') continue
+      // A line cut short by a crash is skipped; the rest of the conversation still reads.
+      try { entries.push({ ...JSON.parse(line) as ChatEntry, seq: entries.length + 1 }) } catch { /* torn line */ }
+    }
+    this.chats.set(projectId, entries)
+    return entries
+  }
+
+  /**
+   * Add a line to the project conversation.
+   * @param entry - who said it and what; empty text is ignored.
+   * @returns the stored line, or undefined when there was nothing to store.
+   */
+  chatAppend(projectId: string, entry: Omit<ChatEntry, 'seq' | 'at'>): ChatEntry | undefined {
+    const text = entry.text.trim()
+    if (text === '') return undefined
+    const entries = this.chat(projectId)
+    const stored: ChatEntry = { ...entry, text: text.length > CHAT_TEXT_LIMIT ? `${text.slice(0, CHAT_TEXT_LIMIT)}…` : text, seq: entries.length + 1, at: Date.now() }
+    mkdirSync(this.projectDir(projectId), { recursive: true })
+    const { seq: _seq, ...line } = stored
+    appendFileSync(this.chatFile(projectId), `${JSON.stringify(line)}\n`)
+    entries.push(stored)
+    this.touch()
+    return stored
+  }
+
+  /**
+   * Read the project conversation.
+   * @param after - return only lines after this position.
+   * @param limit - at most this many, the newest ones.
+   */
+  chatList(projectId: string, after = 0, limit = 200): { entries: ChatEntry[]; total: number } {
+    const entries = this.chat(projectId)
+    const from = Math.max(after, entries.length - limit, 0)
+    return { entries: entries.slice(from), total: entries.length }
+  }
+
   threadsDir(id: string): string { return join(this.root, id, 'threads') }
   /** Whether the project's working directory is the one created for it inside the project folder. */
   ownsWorkspace(id: string): boolean { return this.get(id).cwd === join(this.root, id, 'workspace') }
@@ -293,6 +358,8 @@ export class ProjectStore {
     rmSync(this.memoryDir(id), { recursive: true, force: true })
     rmSync(this.filesDir(id), { recursive: true, force: true })
     rmSync(this.threadsDir(id), { recursive: true, force: true })
+    rmSync(this.chatFile(id), { force: true })
+    this.chats.delete(id)
     // The default working directory lives inside the project folder; keep whatever work it holds.
     try { rmdirSync(this.projectDir(id)) } catch { /* not empty: the workspace is still there */ }
     this.touch()

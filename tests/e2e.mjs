@@ -105,7 +105,8 @@ async function ui() {
   check('new project appears and is selected', (await project(name))?.instructions === '用中文回复。')
 
   // Files: upload two files through the picker, download both, delete one.
-  await tab(2)
+  check('a project opens on its conversation, with a box to write in', await page.locator('.dshp-tab-active').innerText() === '对话' && await page.locator('.dshp-chat-composer textarea').count() === 1)
+  await tab(3)
   const text = Buffer.from('你好，项目 hello\n')
   const binary = randomBytes(300 * 1024)
   await page.locator('.dshp-root input[type=file]').setInputFiles([
@@ -126,7 +127,7 @@ async function ui() {
   check('deleting a file removes it', (await api('GET', `/projects/${id}/files`)).body.files.length === 1)
 
   // Memory: add a document, edit and save it, see the index pointer, delete it.
-  await tab(1)
+  await tab(2)
   await page.locator('.dshp-doclist > button.dshp-button-quiet').click()
   await page.locator('.dshp-doclist form input').fill('deploy')
   await page.locator('.dshp-doclist form input').press('Enter')
@@ -142,7 +143,7 @@ async function ui() {
   check('memory document is deleted', (await api('GET', `/projects/${id}/memory`)).body.documents.every(doc => doc.path !== 'deploy.md'))
 
   // Settings: rename, change the instructions, then delete the project with its confirmation.
-  await tab(3)
+  await tab(4)
   const renamed = `${name} 改名`
   check('a project made with its own folder isolates threads by default', (await project(name)).isolation === true)
   await page.locator('.dshp-tabpanel .dshp-form input[type=checkbox]').uncheck()
@@ -173,7 +174,7 @@ async function en() {
   const id = await create(name)
   await api('PUT', `/projects/${id}/files/raw?path=a.txt`, {})
   const seen = []
-  for (const index of [0, 1, 2, 3]) {
+  for (const index of [0, 1, 2, 3, 4]) {
     await tab(index)
     await page.waitForTimeout(400)
     const main = await page.locator('.dshp-main').innerText()
@@ -183,7 +184,7 @@ async function en() {
   }
   check('no Chinese text on any tab', seen.every(text => !CJK.test(text)), seen.find(text => CJK.test(text))?.slice(0, 200))
   const tabs = await page.locator('.dshp-tab').allInnerTexts()
-  check('tab labels are English', /^Threads/.test(tabs[0]) && tabs[1] === 'Memory' && tabs[2] === 'Files', tabs.join(','))
+  check('tab labels are English', tabs[0] === 'Chat' && /^Threads/.test(tabs[1]) && tabs[2] === 'Memory' && tabs[3] === 'Files', tabs.join(','))
   check('no raw locale keys leak', seen.every(text => !/dsh\.projects\.|\b(thread|group|state|form|files|memory|settings|chat)\.[a-z]+\b/.test(text)))
   if (!keep) await api('DELETE', `/projects/${id}`)
   check('no page errors', errors.length === 0, errors.join(' | '))
@@ -200,10 +201,11 @@ async function threads() {
   const card = title => page.locator('.dshp-thread', { hasText: title })
   const group = title => card(title).locator('xpath=ancestor::section[1]').locator('.dshp-group')
   const start = async (title, brief) => {
-    await page.locator('.dshp-toggle input').check()
-    await page.locator('.dshp-composer input.dshp-input').fill(title)
-    await page.locator('.dshp-composer textarea').fill(brief)
-    await page.locator('.dshp-composer .dshp-button-primary').click()
+    await page.locator('.dshp-tab').nth(1).click()
+    await page.locator('.dshp-newthread-open').click()
+    await page.locator('.dshp-newthread input.dshp-input').fill(title)
+    await page.locator('.dshp-newthread textarea').fill(brief)
+    await page.locator('.dshp-newthread .dshp-button-primary').click()
     await card(title).waitFor()
   }
   const settled = handle => until(async () => {
@@ -283,8 +285,11 @@ async function threads() {
   }
 
   // 6. The coordinator starts a thread; that thread reads and messages another thread; the coordinator resolves it.
-  await page.locator('.dshp-composer textarea').fill('请开一个新线程，标题“核对说明线程”。让它用 project_thread_read 读取线程 t1 的汇报，再用 project_thread_message 给 t1 发一条消息：“收到，无需修改，请直接再次汇报 done。” 然后它自己汇报 done。等它汇报 done 之后，你用 project_thread_resolve 把这个新线程标记为已解决，并用 project_thread_rename 把它改名为“核对完成”。')
-  await page.locator('.dshp-composer .dshp-button-primary').click()
+  await page.locator('.dshp-tab').nth(0).click()
+  const before = (await api('GET', `/projects/${id}/chat`)).body.total
+  await page.locator('.dshp-chat-composer textarea').fill('请开一个新线程，标题“核对说明线程”。让它用 project_thread_read 读取线程 t1 的汇报，再用 project_thread_message 给 t1 发一条消息：“收到，无需修改，请直接再次汇报 done。” 然后它自己汇报 done。等它汇报 done 之后，你用 project_thread_resolve 把这个新线程标记为已解决，并用 project_thread_rename 把它改名为“核对完成”。')
+  await page.locator('.dshp-chat-composer .dshp-button-primary').click()
+  check('what the person wrote shows in the conversation', await until(async () => await page.locator('.dshp-chat-user', { hasText: '核对说明线程' }).count() === 1))
   const third = await until(async () => { const now = await thread('t3'); return now?.resolved === true && now.title === '核对完成' ? now : undefined }, 300_000)
   const t3 = third || await thread('t3')
   check('coordinator started a thread', t3 !== undefined && t3.startedBy === 'coordinator')
@@ -292,6 +297,18 @@ async function threads() {
   check('coordinator resolved and renamed it', t3?.resolved === true && t3?.title === '核对完成', `${t3?.resolved} ${t3?.title}`)
   const t1 = await until(async () => { const now = await thread('t1'); return now.reports.length >= 3 && !now.running ? now : undefined }, 180_000)
   check('thread-to-thread message reached t1 and it reported again', t1 !== undefined && t1 !== false, `reports=${(await thread('t1')).reports.length}`)
+  // The conversation holds the whole exchange: the person's message, the thread's report, the coordinator's answer.
+  const said = await until(async () => {
+    const lines = (await api('GET', `/projects/${id}/chat?after=${before}`)).body.entries
+    return lines.some(line => line.role === 'coordinator') && !(await project(name)).coordinator.running ? lines : undefined
+  }, 120_000) || []
+  check('the conversation recorded the person, the thread report and the coordinator', said[0]?.role === 'user' && said.some(line => line.role === 'thread' && line.threadId === 't3' && line.state === 'done') && said.at(-1)?.role === 'coordinator', JSON.stringify(said.map(line => [line.role, line.threadId, line.text.slice(0, 40)])))
+  await page.locator('.dshp-tab').nth(0).click()
+  check('the coordinator\'s answer shows in the conversation', await until(async () => await page.locator('.dshp-chat-coordinator').count() >= 1))
+  check('the thread\'s report shows in the conversation', await page.locator('.dshp-chat-thread', { hasText: '核对' }).count() >= 1)
+  await shot('chat-final')
+  await page.locator('.dshp-chat-thread .dshp-chat-view').first().click()
+  check('"view thread" goes to the threads tab', (await page.locator('.dshp-tab-active').innerText()).startsWith('线程'))
   await shot('threads-final')
   const state = await project(name)
   console.log(`  project ${id}: coordinator=${state.coordinator?.sessionId} threads=${state.threads.map(entry => `${entry.id}:${entry.state}${entry.resolved ? ':resolved' : ''}`).join(' ')}`)

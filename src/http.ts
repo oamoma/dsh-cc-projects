@@ -61,6 +61,7 @@ async function projectView(store: ProjectStore, runtime: ApiRuntime, project: Pr
     canIsolate: isolatable(project.cwd),
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
+    chat: store.chatList(project.id, 0, 0).total,
     coordinator: project.coordinatorSessionId === undefined
       ? null
       : { sessionId: project.coordinatorSessionId, ...await runtime.activity(project.coordinatorSessionId) },
@@ -171,6 +172,10 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
         return json(200, { sessionId: sent.sessionId, messageId: sent.messageId })
       }
       return json(200, { sessionId: await runtime.ensureCoordinator(projectId, title) })
+    }
+    if (section === 'chat' && method === 'GET') {
+      const after = Number(new URL(request.url).searchParams.get('after') ?? '0')
+      return json(200, store.chatList(projectId, Number.isSafeInteger(after) && after > 0 ? after : 0))
     }
     if (section === 'threads') {
       const threadId = parts[3]

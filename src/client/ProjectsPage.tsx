@@ -1,6 +1,6 @@
 /** The Projects panel: project list, and for one project its threads, memory, files and instructions. */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ApiError, type Api, type FileEntry, type ProjectView, type ThreadState, type ThreadView, type Waiting } from './api.ts'
+import { ApiError, type Api, type ChatEntry, type FileEntry, type ProjectView, type ThreadState, type ThreadView, type Waiting } from './api.ts'
 import type { LocaleKey } from './locales.ts'
 
 export interface ProjectsPageProps {
@@ -11,7 +11,7 @@ export interface ProjectsPageProps {
 }
 
 type T = ProjectsPageProps['t']
-type Tab = 'threads' | 'memory' | 'files' | 'settings'
+type Tab = 'chat' | 'threads' | 'memory' | 'files' | 'settings'
 type Run = (work: () => Promise<void>) => Promise<boolean>
 
 const POLL_MS = 2000
@@ -251,11 +251,170 @@ function ThreadCard({ project, thread, t, api, run, openSession }: {
   )
 }
 
-function ThreadsTab({ project, t, api, run, openSession }: { project: ProjectView; t: T; api: Api; run: Run; openSession: (id: string) => void }) {
+/** Inline marks of the small Markdown subset the conversation shows: `code`, **bold** and [links](…). */
+function inline(text: string): ReactNode[] {
+  return text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)\s]+\))/).map((part, index) => {
+    if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) return <code key={index} className="dshp-code">{part.slice(1, -1)}</code>
+    if (part.length > 4 && part.startsWith('**') && part.endsWith('**')) return <strong key={index}>{inline(part.slice(2, -2))}</strong>
+    const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(part)
+    if (link === null) return part
+    // Only web addresses become links; a path on the machine is shown by its label.
+    return /^https?:\/\//.test(link[2] ?? '')
+      ? <a key={index} className="dshp-link" href={link[2]} target="_blank" rel="noreferrer noopener">{link[1]}</a>
+      : <code key={index} className="dshp-code">{link[1]}</code>
+  })
+}
+
+/** Headings, lists, code fences and paragraphs; anything else stays as written. Builds elements only, never HTML. */
+function Markdown({ text }: { text: string }) {
+  const blocks: ReactNode[] = []
+  const lines = text.split('\n')
+  let paragraph: string[] = []
+  let items: { ordered: boolean; rows: string[] } | undefined
+  const flush = (): void => {
+    if (paragraph.length > 0) blocks.push(<p key={blocks.length}>{inline(paragraph.join('\n'))}</p>)
+    paragraph = []
+    if (items !== undefined) {
+      const rows = items.rows.map((row, index) => <li key={index}>{inline(row)}</li>)
+      blocks.push(items.ordered ? <ol key={blocks.length}>{rows}</ol> : <ul key={blocks.length}>{rows}</ul>)
+    }
+    items = undefined
+  }
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    if (line.trimStart().startsWith('```')) {
+      flush()
+      const code: string[] = []
+      for (index += 1; index < lines.length && !(lines[index] ?? '').trimStart().startsWith('```'); index += 1) code.push(lines[index] ?? '')
+      blocks.push(<pre key={blocks.length} className="dshp-pre">{code.join('\n')}</pre>)
+      continue
+    }
+    const heading = /^(#{1,4})\s+(.*)$/.exec(line)
+    const item = /^\s*(?:([-*])|(\d+)[.)])\s+(.*)$/.exec(line)
+    if (heading !== null) {
+      flush()
+      blocks.push(<p key={blocks.length} className="dshp-md-heading">{inline(heading[2] ?? '')}</p>)
+    } else if (item !== null) {
+      const ordered = item[2] !== undefined
+      if (paragraph.length > 0 || (items !== undefined && items.ordered !== ordered)) flush()
+      items ??= { ordered, rows: [] }
+      items.rows.push(item[3] ?? '')
+    } else if (line.trim() === '') {
+      flush()
+    } else {
+      if (items !== undefined) flush()
+      paragraph.push(line)
+    }
+  }
+  flush()
+  return <div className="dshp-md">{blocks}</div>
+}
+
+function clock(at: number): string {
+  return new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function ChatLine({ project, entry, t, api, showThread }: { project: ProjectView; entry: ChatEntry; t: T; api: Api; showThread: () => void }) {
+  const [full, setFull] = useState(false)
+  if (entry.role === 'user') {
+    return (
+      <div className="dshp-chat-line dshp-chat-user">
+        <div className="dshp-chat-bubble">{entry.text}</div>
+        <span className="dshp-meta">{clock(entry.at)}</span>
+      </div>
+    )
+  }
+  if (entry.role === 'coordinator') {
+    return (
+      <div className="dshp-chat-line dshp-chat-coordinator">
+        <span className="dshp-meta">{t('chat.coordinator')} · {clock(entry.at)}</span>
+        <Markdown text={entry.text} />
+      </div>
+    )
+  }
+  const long = entry.text.length > 280 || entry.text.split('\n').length > 4
+  return (
+    <div className="dshp-chat-line dshp-chat-thread">
+      <div className="dshp-row">
+        {entry.state === undefined ? null : <span className={`dshp-badge dshp-badge-${entry.state}`}>{t(`state.${entry.state}`)}</span>}
+        <strong className="dshp-chat-thread-title">{entry.threadTitle ?? entry.threadId}</strong>
+        <span className="dshp-meta dshp-grow">{entry.threadId}{entry.state === undefined ? ` · ${t('chat.thread.said')}` : ''} · {clock(entry.at)}</span>
+        <button type="button" className="dshp-button dshp-button-quiet dshp-chat-view" onClick={showThread}>{t('chat.thread.view')}</button>
+      </div>
+      <p className={full || !long ? 'dshp-summary' : 'dshp-summary dshp-clamp'}>{entry.text}</p>
+      {long ? <button type="button" className="dshp-button dshp-button-quiet dshp-chat-more" onClick={() => { setFull(!full) }}>{t(full ? 'chat.less' : 'chat.more')}</button> : null}
+      {entry.files === undefined ? null : (
+        <ul className="dshp-outputs">
+          {entry.files.map(path => <li key={path}><a className="dshp-output dshp-mono" href={api.fileUrl(project.id, path)} download={baseName(path)}>{path}</a></li>)}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+/** The project conversation: the person and the coordinator, with each thread's reports in between. */
+function ChatTab({ project, t, api, run, openSession, showThreads }: {
+  project: ProjectView; t: T; api: Api; run: Run; openSession: (id: string) => void; showThreads: () => void
+}) {
+  const [entries, setEntries] = useState<readonly ChatEntry[]>([])
   const [message, setMessage] = useState('')
-  const [direct, setDirect] = useState(false)
+  const [sending, setSending] = useState(false)
+  const loaded = useRef(0)
+  const lines = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    let live = true
+    void api.chat(project.id, loaded.current).then((result) => {
+      if (!live || result.entries.length === 0) return
+      loaded.current = result.entries[result.entries.length - 1]?.seq ?? loaded.current
+      setEntries(known => [...known, ...result.entries.filter(entry => !known.some(seen => seen.seq === entry.seq))])
+    }).catch(() => undefined)
+    return () => { live = false }
+  }, [api, project.id, project.chat])
+  const coordinator = project.coordinator
+  // Follow the conversation: new lines come in at the bottom.
+  useEffect(() => { if (lines.current !== null) lines.current.scrollTop = lines.current.scrollHeight }, [entries.length, coordinator?.running, coordinator?.waiting])
+  const send = (): void => {
+    if (message.trim() === '' || sending) return
+    setSending(true)
+    void run(async () => {
+      await api.coordinator(project.id, chatTitle(project, t), message)
+      setMessage('')
+    }).finally(() => { setSending(false) })
+  }
+  return (
+    <div className="dshp-chat">
+      <div className="dshp-chat-lines" ref={lines}>
+        {entries.length === 0 && coordinator?.running !== true ? <p className="dshp-muted dshp-empty-line">{t('chat.empty')}</p> : null}
+        {entries.map(entry => <ChatLine key={entry.seq} project={project} entry={entry} t={t} api={api} showThread={showThreads} />)}
+        {coordinator !== null && coordinator.waiting !== null ? (
+          <div className="dshp-chat-status dshp-row">
+            <span className="dshp-badge dshp-badge-blocked">{t(`waiting.${coordinator.waiting}`)}</span>
+            <span className="dshp-grow">{t('chat.waiting')}</span>
+            <button type="button" className="dshp-button" onClick={() => { openSession(coordinator.sessionId) }}>{t('chat.waiting.open')}</button>
+          </div>
+        ) : coordinator?.running === true ? (
+          <div className="dshp-chat-status dshp-row dshp-muted"><span className="dshp-pulse" aria-hidden="true" />{t('chat.working')}</div>
+        ) : null}
+      </div>
+      <div className="dshp-card dshp-composer dshp-chat-composer">
+        <textarea
+          className="dshp-input" rows={2} value={message} placeholder={t('chat.placeholder')}
+          onChange={(event) => { setMessage(event.target.value) }}
+          onKeyDown={(event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); send() } }}
+        />
+        <div className="dshp-row">
+          <span className="dshp-grow" />
+          <button type="button" className="dshp-button dshp-button-primary" disabled={message.trim() === '' || sending} onClick={send}>{t('chat.send')}</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function ThreadsTab({ project, t, api, run, openSession }: { project: ProjectView; t: T; api: Api; run: Run; openSession: (id: string) => void }) {
+  const [creating, setCreating] = useState(false)
+  const [brief, setBrief] = useState('')
   const [title, setTitle] = useState('')
-  const [notice, setNotice] = useState(false)
   const groups = useMemo(() => {
     const open = project.threads.filter(thread => !thread.resolved)
     const newest = (a: ThreadView, b: ThreadView): number => b.updatedAt - a.updatedAt
@@ -267,41 +426,32 @@ function ThreadsTab({ project, t, api, run, openSession }: { project: ProjectVie
       { key: 'group.resolved' as const, threads: project.threads.filter(thread => thread.resolved).sort(newest) },
     ].filter(group => group.threads.length > 0)
   }, [project.threads])
-  const send = (): void => {
+  const start = (): void => {
     void run(async () => {
-      if (direct) await api.startThread(project.id, { title, brief: message })
-      else await api.coordinator(project.id, chatTitle(project, t), message)
-      setNotice(!direct)
-      setMessage('')
+      await api.startThread(project.id, { title, brief })
+      setBrief('')
       setTitle('')
-      setDirect(false)
+      setCreating(false)
     })
   }
   return (
     <div className="dshp-stack">
-      <div className="dshp-card dshp-composer">
-        {direct ? (
-          <input className="dshp-input" value={title} placeholder={t('thread.title.placeholder')} aria-label={t('thread.title')} onChange={(event) => { setTitle(event.target.value) }} />
-        ) : null}
-        <textarea
-          className="dshp-input" rows={3} value={message}
-          placeholder={t(direct ? 'thread.brief.placeholder' : 'chat.placeholder')}
-          onChange={(event) => { setMessage(event.target.value); setNotice(false) }}
-        />
-        <div className="dshp-row">
-          <label className="dshp-toggle">
-            <input type="checkbox" checked={direct} onChange={(event) => { setDirect(event.target.checked) }} />
-            {t('thread.new')}
-          </label>
-          <span className="dshp-grow dshp-muted">{notice ? t('chat.sent') : ''}</span>
-          <button
-            type="button" className="dshp-button dshp-button-primary"
-            disabled={message.trim() === '' || (direct && title.trim() === '')} onClick={send}
-          >
-            {t(direct ? 'thread.start' : 'chat.send')}
-          </button>
+      {creating ? (
+        <div className="dshp-card dshp-composer dshp-newthread">
+          <input className="dshp-input" value={title} autoFocus placeholder={t('thread.title.placeholder')} aria-label={t('thread.title')} onChange={(event) => { setTitle(event.target.value) }} />
+          <textarea className="dshp-input" rows={3} value={brief} placeholder={t('thread.brief.placeholder')} aria-label={t('thread.brief')} onChange={(event) => { setBrief(event.target.value) }} />
+          <div className="dshp-row">
+            <span className="dshp-grow" />
+            <button type="button" className="dshp-button dshp-button-quiet" onClick={() => { setCreating(false) }}>{t('thread.cancel')}</button>
+            <button type="button" className="dshp-button dshp-button-primary" disabled={brief.trim() === '' || title.trim() === ''} onClick={start}>{t('thread.start')}</button>
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="dshp-row">
+          <span className="dshp-grow" />
+          <button type="button" className="dshp-button dshp-newthread-open" onClick={() => { setCreating(true) }}>+ {t('thread.create')}</button>
+        </div>
+      )}
       {groups.length === 0 ? <p className="dshp-muted dshp-empty-line">{t('threads.empty')}</p> : null}
       {groups.map(group => (
         <section key={group.key} className="dshp-stack">
@@ -493,8 +643,8 @@ function SettingsTab({ project, t, api, run, onDeleted }: { project: ProjectView
 function ProjectDetail({ project, t, api, run, stamp, openSession, onDeleted }: {
   project: ProjectView; t: T; api: Api; run: Run; stamp: string; openSession: (id: string) => void; onDeleted: () => void
 }) {
-  const [tab, setTab] = useState<Tab>('threads')
-  const tabs: readonly Tab[] = ['threads', 'memory', 'files', 'settings']
+  const [tab, setTab] = useState<Tab>('chat')
+  const tabs: readonly Tab[] = ['chat', 'threads', 'memory', 'files', 'settings']
   const openChat = (): void => {
     void run(async () => { openSession((await api.coordinator(project.id, chatTitle(project, t))).sessionId) })
   }
@@ -505,8 +655,7 @@ function ProjectDetail({ project, t, api, run, stamp, openSession, onDeleted }: 
           <h2 className="dshp-project-name">{project.name}</h2>
           <p className="dshp-meta dshp-mono">{project.cwd}</p>
         </div>
-        <button type="button" className="dshp-button dshp-button-primary" onClick={openChat}>
-          {project.coordinator?.running === true ? <span className="dshp-pulse" aria-hidden="true" /> : null}
+        <button type="button" className="dshp-button" onClick={openChat}>
           {t('chat.open')}
         </button>
       </header>
@@ -514,11 +663,13 @@ function ProjectDetail({ project, t, api, run, stamp, openSession, onDeleted }: 
         {tabs.map(name => (
           <button key={name} type="button" role="tab" aria-selected={tab === name} className={tab === name ? 'dshp-tab dshp-tab-active' : 'dshp-tab'} onClick={() => { setTab(name) }}>
             {t(`tab.${name}`)}
+            {name === 'chat' && project.coordinator?.running === true ? <span className="dshp-pulse" aria-hidden="true" /> : null}
             {name === 'threads' ? <span className="dshp-count">{project.threads.filter(thread => !thread.resolved).length}</span> : null}
           </button>
         ))}
       </div>
       <div className="dshp-tabpanel" role="tabpanel">
+        {tab === 'chat' ? <ChatTab project={project} t={t} api={api} run={run} openSession={openSession} showThreads={() => { setTab('threads') }} /> : null}
         {tab === 'threads' ? <ThreadsTab project={project} t={t} api={api} run={run} openSession={openSession} /> : null}
         {tab === 'memory' ? <MemoryTab project={project} t={t} api={api} run={run} stamp={stamp} /> : null}
         {tab === 'files' ? <FilesTab project={project} t={t} api={api} run={run} stamp={stamp} /> : null}

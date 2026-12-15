@@ -39,8 +39,22 @@ export interface ProjectView {
   readonly isolation: boolean
   /** Whether the working directory is a git repository that threads can branch from. */
   readonly canIsolate: boolean
+  /** Number of lines in the project conversation; it grows when someone says something. */
+  readonly chat: number
   readonly coordinator: { readonly sessionId: string; readonly running: boolean; readonly waiting: Waiting } | null
   readonly threads: readonly ThreadView[]
+}
+
+/** One line of the project conversation. */
+export interface ChatEntry {
+  readonly seq: number
+  readonly at: number
+  readonly role: 'user' | 'coordinator' | 'thread'
+  readonly text: string
+  readonly threadId?: string
+  readonly threadTitle?: string
+  readonly state?: ThreadState
+  readonly files?: readonly string[]
 }
 
 export interface FileEntry {
@@ -80,6 +94,7 @@ export const api = {
   deleteProject: (id: string) => call<unknown>('DELETE', project(id)),
   coordinator: (id: string, title: string, message?: string) =>
     call<{ sessionId: string }>('POST', `${project(id)}/coordinator`, message === undefined ? { title } : { title, message }),
+  chat: (id: string, after: number) => call<{ entries: ChatEntry[]; total: number }>('GET', `${project(id)}/chat?after=${after}`),
   startThread: (id: string, input: { title: string; brief: string }) =>
     call<{ thread: ThreadView }>('POST', `${project(id)}/threads`, input),
   updateThread: (id: string, threadId: string, patch: { title?: string; resolved?: boolean; message?: string; remindDays?: number; stop?: true; merge?: true }) =>

@@ -25,6 +25,8 @@ export class ProjectRuntime {
   private readonly reported = new Set<string>()
   /** Threads already reminded in their current turn, so a thread that ignores the reminder can still stop. */
   private readonly reminded = new Set<string>()
+  /** The coordinator's latest words in its open turn, by Session. */
+  private readonly saying = new Map<string, string>()
   /** Whether each isolated thread's Session is currently listed in the sidebar; absent means listed. */
   private readonly shown = new Map<string, boolean>()
   private reconciling: Promise<void> = Promise.resolve()
@@ -189,6 +191,12 @@ export class ProjectRuntime {
     if (text.trim() === '') throw new ProjectError('invalid', 'the message is empty')
     const sessionId = await this.ensureCoordinator(projectId, title)
     const agent = await this.agentOf(sessionId)
+    // What a thread asks the coordinator belongs to the project conversation; the person's own words are
+    // recorded when the coordinator's Session receives them, so typing there directly is covered too.
+    if (sender.kind === 'agent') {
+      const from = this.store.roleOf(sender.agent.id)
+      if (from?.role === 'thread') this.store.chatAppend(projectId, { role: 'thread', text, threadId: from.thread.id, threadTitle: from.thread.title })
+    }
     return { messageId: await this.deliver(agent, `${prefix}${text}`, sender, 'steer'), sessionId }
   }
 
@@ -202,6 +210,10 @@ export class ProjectRuntime {
     this.checkpoint(projectId, threadId)
     const thread = this.store.report(projectId, threadId, report)
     this.reported.add(thread.sessionId)
+    this.store.chatAppend(projectId, {
+      role: 'thread', text: report.summary, threadId: thread.id, threadTitle: thread.title, state: report.state,
+      ...(report.files === undefined || report.files.length === 0 ? {} : { files: report.files }),
+    })
     const project = this.store.get(projectId)
     if (project.coordinatorSessionId !== undefined) {
       try {
@@ -412,11 +424,36 @@ export class ProjectRuntime {
         source: { kind: 'dsh-projects', form: 'notice', summary: 'Project thread asked to report before stopping' },
       }))
     })
+    // The project conversation: what the person tells the coordinator, and what the coordinator says when a
+    // turn of its ends. Text it writes between tool calls is working notes, so only the last of a turn is kept.
+    this.ctx.on('session/event', (session, event) => {
+      const role = this.store.roleOf(session.id)
+      if (role?.role !== 'coordinator') return
+      if (event.type === 'user/message') {
+        if (event.data.source?.kind !== 'user') return
+        const text = textOf(event.data.content)
+        if (!text.trimStart().startsWith('<system-reminder>')) this.store.chatAppend(role.project.id, { role: 'user', text })
+      } else if (event.type === 'assistant/message') {
+        const text = textOf(event.data.message.content)
+        if (text.trim() !== '') this.saying.set(session.id, text)
+      } else if (event.type === 'turn/end') {
+        const text = this.saying.get(session.id)
+        this.saying.delete(session.id)
+        if (text !== undefined) this.store.chatAppend(role.project.id, { role: 'coordinator', text })
+      }
+    })
     this.ctx.on('agent/disposed', ({ agent }) => {
       this.reported.delete(agent.id)
       this.reminded.delete(agent.id)
+      this.saying.delete(agent.id)
     })
   }
+}
+
+/** The text a message shows, without tool calls, images and reasoning. */
+function textOf(content: readonly { readonly type: string; readonly text?: unknown }[] | string | undefined): string {
+  if (typeof content === 'string') return content
+  return (content ?? []).filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text as string).join('\n\n')
 }
 
 declare module '@deepseek-ai/dsh-llm' {
