@@ -3,6 +3,12 @@
 //   dsh web --no-open            # prints http://127.0.0.1:3080/?token=...
 //   DSH_URL='http://127.0.0.1:3080/?token=...' node tests/e2e.mjs [ui] [en] [threads]
 //
+// Against dsh Desktop, start it with a renderer debug port (the development build opens 9222) and give that
+// instead of DSH_URL. Desktop has one window in one language, so run `ui threads` with the app in Chinese
+// and `en` with the app in English:
+//
+//   DSH_CDP='http://127.0.0.1:9222' node tests/e2e.mjs ui threads
+//
 // `ui` and `en` need no model. `threads` starts real threads, so it needs a working model and spends tokens.
 // With DSH_HOME set to that dsh's home, `threads` also reads the session log to prove the stop reminder fired.
 // Needs Playwright with a Chromium it can launch. Everything it creates is in projects named "E2E ...",
@@ -15,7 +21,8 @@ import { zstdDecompressSync } from 'node:zlib'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
 const url = process.env.DSH_URL
-if (url === undefined) throw new Error('set DSH_URL to the address dsh web printed, token included')
+const cdp = process.env.DSH_CDP
+if (url === undefined && cdp === undefined) throw new Error('set DSH_URL to the address dsh web printed, token included, or DSH_CDP to dsh Desktop\'s renderer debug address')
 const parts = process.argv.length > 2 ? process.argv.slice(2) : ['ui', 'en', 'threads']
 const keep = process.env.KEEP === '1'
 const shots = process.env.SHOTS
@@ -29,14 +36,28 @@ const sha = data => createHash('sha256').update(data).digest('hex')
 const CJK = /[㐀-鿿]/
 
 // Chromium names downloads in the system encoding; without a UTF-8 locale a non-ASCII name becomes "download".
-const browser = await chromium.launch({ env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } })
+const browser = cdp === undefined
+  ? await chromium.launch({ env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } })
+  : await chromium.connectOverCDP(cdp)
+
+/** The Desktop window: the one page Electron serves from its own scheme. Nothing here may close it. */
+async function desktopPage(locale) {
+  const page = browser.contexts().flatMap(context => context.pages()).find(candidate => candidate.url().startsWith('dsh-app://'))
+  if (page === undefined) throw new Error('no dsh Desktop window found on DSH_CDP')
+  const language = await page.evaluate(() => document.documentElement.lang || navigator.language)
+  if (language.slice(0, 2) !== locale.slice(0, 2)) throw new Error(`dsh Desktop runs in "${language}"; this part needs ${locale}`)
+  await page.setViewportSize({ width: 1440, height: 900 }).catch(() => undefined)
+  return { context: { close: async () => undefined }, page }
+}
 
 async function open(locale) {
-  const context = await browser.newContext({ locale, viewport: { width: 1440, height: 900 }, acceptDownloads: true })
-  const page = await context.newPage()
+  const { context, page } = cdp === undefined ? await (async () => {
+    const context = await browser.newContext({ locale, viewport: { width: 1440, height: 900 }, acceptDownloads: true })
+    return { context, page: await context.newPage() }
+  })() : await desktopPage(locale)
   const errors = []
   page.on('pageerror', error => errors.push(String(error)))
-  await page.goto(url)
+  if (cdp === undefined) await page.goto(url)
   const entry = page.getByRole('button', { name: locale.startsWith('zh') ? '项目' : 'Projects', exact: true })
   await entry.first().click({ timeout: 30_000 })
   await page.locator('.dshp-root').waitFor()
