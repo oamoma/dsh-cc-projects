@@ -260,3 +260,38 @@
 .dshp-thread-closed { padding-top: 10px; padding-bottom: 10px; }
 .dshp-summary { cursor: pointer; }
 .dshp-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+
+/* Project conversation */
+/* The conversation fills the window: its lines scroll, the box to write in stays put below them. */
+.dshp-chat { display: flex; flex-direction: column; gap: 12px; height: calc(100vh - 190px); min-height: 320px; }
+.dshp-chat-lines { display: flex; flex-direction: column; gap: 16px; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 4px; }
+.dshp-chat-lines > * { flex: 0 0 auto; }
+.dshp-chat-line { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dshp-chat-user { align-items: flex-end; }
+.dshp-chat-bubble {
+  max-width: 80%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dshp-chat-thread {
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dshp-chat-thread-title { font-weight: 500; }
+.dshp-chat-view, .dshp-chat-more { padding: 2px 6px; font-size: 12px; }
+.dshp-chat-more { align-self: flex-start; }
+.dshp-chat-status { padding: 4px 0; font-size: 13px; }
+.dshp-chat-composer { flex: 0 0 auto; }
+.dshp-md { display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+.dshp-md p { margin: 0; white-space: pre-wrap; }
+.dshp-md ul, .dshp-md ol { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
+.dshp-md-heading { font-weight: 600; }
+.dshp-code { padding: 1px 4px; border-radius: 4px; background: var(--dsw-alias-interactive-bg-hover); font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 0.92em; }
+.dshp-pre { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover); font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 12px; overflow-x: auto; }
+.dshp-link { color: var(--dsw-alias-state-business-primary); text-decoration: none; }
+.dshp-link:hover { text-decoration: underline; }
