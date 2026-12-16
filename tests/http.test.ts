@@ -30,6 +30,11 @@ function setup() {
     retireProject: async projectId => store.get(projectId).threads.filter(thread => running.delete(thread.sessionId)).length,
     mergeThread: (projectId, threadId) => ({ thread: store.setCommits(projectId, threadId, { mergedHead: store.thread(projectId, threadId).head }), into: 'main', commits: 1 }),
     messageThread: async (_projectId, threadId, text) => { sent.push(`${threadId}:${text}`); return 'm1' },
+    answerDecision: async (projectId, decisionId, choice) => {
+      const decision = store.answerDecision(projectId, decisionId, choice)
+      sent.push(`${decision.threadId ?? 'coordinator'}:picked ${decision.options[choice]?.label}`)
+      return decision
+    },
     messageCoordinator: async (projectId, text) => {
       sent.push(`coordinator:${text}`)
       return { messageId: 'm2', sessionId: await runtime.ensureCoordinator(projectId) }
@@ -148,4 +153,18 @@ test('a folder made for the project is a repository and isolates threads; a plai
   assert.equal(plain.isolation, false)
   assert.equal((await call('POST', `/projects/${plain.id}`, { isolation: true })).status, 400)
   assert.equal((await call('POST', `/projects/${own.id}`, { isolation: false })).body.project.isolation, false)
+})
+
+test('a decision is shown with the project, answered once, and the pick goes to whoever asked', async () => {
+  const { store, call, sent } = setup()
+  const id = (await call('POST', '/projects', { name: 'Pick' })).body.project.id as string
+  await call('POST', `/projects/${id}/threads`, { title: 'One', brief: 'do it' })
+  const asked = store.addDecision(id, { threadId: 't1', question: 'Which database?', options: [{ label: 'SQLite', consequence: 'One file.' }, { label: 'Postgres', consequence: 'Needs a server.' }], recommended: 0 })
+  const shown = (await call('GET', '/state')).body.projects.find((project: { id: string }) => project.id === id).decisions
+  assert.deepEqual([shown.length, shown[0].id, shown[0].threadId, shown[0].answer], [1, asked.id, 't1', undefined])
+  assert.equal((await call('POST', `/projects/${id}/decisions/${asked.id}`, { choice: 5 })).status, 400)
+  assert.equal((await call('POST', `/projects/${id}/decisions/${asked.id}`, { choice: 1 })).body.decision.answer, 1)
+  assert.equal((await call('POST', `/projects/${id}/decisions/${asked.id}`, { choice: 0 })).status, 409)
+  assert.equal((await call('POST', `/projects/${id}/decisions/d9`, { choice: 0 })).status, 404)
+  assert.deepEqual(sent, ['t1:picked Postgres'])
 })

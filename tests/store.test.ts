@@ -156,3 +156,33 @@ test('the project conversation keeps its lines in order, survives a reload and g
   reloaded.remove(project.id)
   assert.throws(() => reloaded.chatList(project.id), /project/)
 })
+
+test('decisions take two to four options, and a new question or a report closes the one before', () => {
+  const store = new ProjectStore(mkdtempSync(join(tmpdir(), 'dshp-decide-')))
+  const project = store.create({ name: 'Decide' })
+  store.addThread(project.id, { sessionId: 's1', title: 'One', brief: 'b', startedBy: 'user' })
+  const options = [{ label: 'A', consequence: 'a' }, { label: 'B', consequence: 'b' }]
+  assert.throws(() => store.addDecision(project.id, { question: 'Q', options: options.slice(0, 1), recommended: 0 }), /two to four/)
+  assert.throws(() => store.addDecision(project.id, { question: 'Q', options, recommended: 2 }), /recommended/)
+  assert.throws(() => store.addDecision(project.id, { question: ' ', options, recommended: 0 }), /question/)
+  const first = store.addDecision(project.id, { threadId: 't1', question: 'First?', options, recommended: 1, reason: 'B is safer.' })
+  const fromCoordinator = store.addDecision(project.id, { question: 'Coordinator?', options, recommended: 0 })
+  const second = store.addDecision(project.id, { threadId: 't1', question: 'Second?', options, recommended: 0 })
+  assert.deepEqual([first.id, fromCoordinator.id, second.id], ['d1', 'd2', 'd3'])
+  assert.equal(store.decision(project.id, 'd1').closed, true)
+  assert.throws(() => store.answerDecision(project.id, 'd1', 0), /no longer open/)
+  assert.equal(store.decision(project.id, 'd2').closed, undefined)
+  store.closeDecisions(project.id, 't1')
+  assert.equal(store.decision(project.id, 'd3').closed, true)
+  assert.equal(store.answerDecision(project.id, 'd2', 1).answer, 1)
+  assert.throws(() => store.answerDecision(project.id, 'd2', 0), /already answered/)
+})
+
+test('messages sent into a thread are kept in order', () => {
+  const store = new ProjectStore(mkdtempSync(join(tmpdir(), 'dshp-notes-')))
+  const project = store.create({ name: 'Notes' })
+  store.addThread(project.id, { sessionId: 's1', title: 'One', brief: 'b', startedBy: 'user' })
+  store.addNote(project.id, 't1', { from: 'user', text: ' add a test ' })
+  store.addNote(project.id, 't1', { from: 'thread', fromThread: 't2', text: 'done on my side' })
+  assert.deepEqual(store.thread(project.id, 't1').notes?.map(note => [note.from, note.fromThread, note.text]), [['user', undefined, 'add a test'], ['thread', 't2', 'done on my side']])
+})

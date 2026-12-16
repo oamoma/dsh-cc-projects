@@ -10,10 +10,10 @@ import type {} from '@deepseek-ai/dsh-session-title'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { SessionActivity } from './http.ts'
-import { REPORT_REMINDER, reportNotice, threadBrief } from './prompts.ts'
+import { DECISION_ANSWER_PREFIX, decisionAnswer, decisionNotice, REPORT_REMINDER, reportNotice, threadBrief } from './prompts.ts'
 import { join } from 'node:path'
 import * as git from './git.ts'
-import { ProjectError, type ProjectRecord, type ProjectStore, type ThreadRecord, type ThreadState } from './store.ts'
+import { ProjectError, type Decision, type DecisionOption, type ProjectRecord, type ProjectStore, type ThreadRecord, type ThreadState } from './store.ts'
 
 const asSessionId = (value: string): SessionId => value as SessionId
 
@@ -151,6 +151,8 @@ export class ProjectRuntime {
     const agent = await this.createSession(project, title, isolated?.worktree)
     const thread = this.store.addThread(projectId, { id, sessionId: agent.id, title, brief, startedBy, ...isolated })
     this.ctx.emit('dsh-projects/roles-changed')
+    // The project conversation shows a thread from the moment it starts, at the place it was started.
+    this.store.chatAppend(projectId, { role: 'thread', kind: 'started', text: title, threadId: thread.id, threadTitle: title })
     await this.deliver(agent, threadBrief(project, title, brief, startedBy), sender, 'followup')
     return thread
   }
@@ -159,13 +161,15 @@ export class ProjectRuntime {
    * Send a message into a thread. A running thread reads it at its next step; an idle one starts a turn.
    * @returns the accepted message id.
    */
-  async messageThread(projectId: string, threadId: string, text: string, sender: Sender): Promise<string> {
+  async messageThread(projectId: string, threadId: string, text: string, sender: Sender, record = true): Promise<string> {
     const thread = this.store.thread(projectId, threadId)
     if (text.trim() === '') throw new ProjectError('invalid', 'the message is empty')
     let prefix = ''
+    let note: { from: 'user' | 'coordinator' | 'thread'; fromThread?: string } = { from: 'user' }
     if (sender.kind === 'agent') {
       if (sender.agent.id === thread.sessionId) throw new ProjectError('invalid', 'a thread cannot message itself')
       const from = this.store.roleOf(sender.agent.id)
+      note = from?.role === 'thread' ? { from: 'thread', fromThread: from.thread.id } : { from: 'coordinator' }
       prefix = from?.role === 'thread'
         ? `Thread ${from.thread.id} "${from.thread.title}" of this project sent a message:\n`
         : 'The project coordinator sent a message:\n'
@@ -178,6 +182,7 @@ export class ProjectRuntime {
     }
     const agent = await this.agentOf(thread.sessionId)
     const id = await this.deliver(agent, `${prefix}${text}`, sender, 'steer')
+    if (record) this.store.addNote(projectId, threadId, { ...note, text })
     if (thread.state !== 'working') this.store.setState(projectId, threadId, 'working')
     if (thread.remindAt !== undefined) this.store.setReminder(projectId, threadId, undefined)
     return id
@@ -210,21 +215,59 @@ export class ProjectRuntime {
     this.checkpoint(projectId, threadId)
     const thread = this.store.report(projectId, threadId, report)
     this.reported.add(thread.sessionId)
+    // A thread that reports has moved on from a question it asked and got no answer to.
+    if (report.state !== 'blocked') this.store.closeDecisions(projectId, threadId)
     this.store.chatAppend(projectId, {
       role: 'thread', text: report.summary, threadId: thread.id, threadTitle: thread.title, state: report.state,
       ...(report.files === undefined || report.files.length === 0 ? {} : { files: report.files }),
     })
-    const project = this.store.get(projectId)
-    if (project.coordinatorSessionId !== undefined) {
-      try {
-        const coordinator = await this.agentOf(project.coordinatorSessionId)
-        await this.deliver(coordinator, reportNotice(thread), { kind: 'agent', agent }, 'steer')
-      } catch (error: unknown) {
-        // The report is stored and shown in the panel; only the coordinator's notice was lost.
-        this.ctx.logger.warn(`dsh-projects: coordinator of "${projectId}" did not receive the report of ${threadId}: ${String(error)}`)
-      }
-    }
+    await this.tellCoordinator(projectId, threadId, reportNotice(thread), agent)
     return thread
+  }
+
+  private async tellCoordinator(projectId: string, threadId: string, text: string, agent: Agent): Promise<void> {
+    const project = this.store.get(projectId)
+    if (project.coordinatorSessionId === undefined) return
+    try {
+      const coordinator = await this.agentOf(project.coordinatorSessionId)
+      await this.deliver(coordinator, text, { kind: 'agent', agent }, 'steer')
+    } catch (error: unknown) {
+      // The report is stored and shown in the panel; only the coordinator's notice was lost.
+      this.ctx.logger.warn(`dsh-projects: coordinator of "${projectId}" did not receive the report of ${threadId}: ${String(error)}`)
+    }
+  }
+
+  /**
+   * Put a choice in front of the person. A thread that asks is blocked until the answer arrives.
+   * @param agent - the asking session's agent: a thread, or the coordinator.
+   * @returns the stored decision.
+   */
+  async askDecision(projectId: string, input: { question: string; options: readonly DecisionOption[]; recommended: number; reason?: string }, agent: Agent): Promise<Decision> {
+    const role = this.store.roleOf(agent.id)
+    const threadId = role?.role === 'thread' ? role.thread.id : undefined
+    const decision = this.store.addDecision(projectId, { ...input, threadId })
+    if (threadId === undefined) {
+      this.store.chatAppend(projectId, { role: 'coordinator', kind: 'decision', decisionId: decision.id, text: decision.question })
+      return decision
+    }
+    this.checkpoint(projectId, threadId)
+    const thread = this.store.report(projectId, threadId, { state: 'blocked', summary: decision.question })
+    this.reported.add(thread.sessionId)
+    this.store.chatAppend(projectId, { role: 'thread', kind: 'decision', decisionId: decision.id, text: decision.question, threadId, threadTitle: thread.title, state: 'blocked' })
+    await this.tellCoordinator(projectId, threadId, decisionNotice(thread, decision), agent)
+    return decision
+  }
+
+  /**
+   * Record the person's pick and tell whoever asked.
+   * @param choice - index of the picked option.
+   */
+  async answerDecision(projectId: string, decisionId: string, choice: number): Promise<Decision> {
+    const decision = this.store.answerDecision(projectId, decisionId, choice)
+    const text = decisionAnswer(decision)
+    if (decision.threadId === undefined) await this.messageCoordinator(projectId, text, { kind: 'user' })
+    else await this.messageThread(projectId, decision.threadId, text, { kind: 'user' }, false)
+    return decision
   }
 
   /**
@@ -432,7 +475,8 @@ export class ProjectRuntime {
       if (event.type === 'user/message') {
         if (event.data.source?.kind !== 'user') return
         const text = textOf(event.data.content)
-        if (!text.trimStart().startsWith('<system-reminder>')) this.store.chatAppend(role.project.id, { role: 'user', text })
+        // The answer to a decision card already shows on the card.
+        if (!text.trimStart().startsWith('<system-reminder>') && !text.startsWith(DECISION_ANSWER_PREFIX)) this.store.chatAppend(role.project.id, { role: 'user', text })
       } else if (event.type === 'assistant/message') {
         const text = textOf(event.data.message.content)
         if (text.trim() !== '') this.saying.set(session.id, text)

@@ -8,7 +8,7 @@ import type { ProjectRuntime } from './runtime.ts'
 import { CHECK_STATES, ProjectError, THREAD_STATES, type ProjectStore, type SessionRole, type ThreadRecord } from './store.ts'
 
 const SHARED_TOOLS = ['project_memory_read', 'project_memory_write', 'project_file_save'] as const
-const BOTH_ROLES = ['project_thread_message', 'project_thread_list', 'project_thread_read', 'project_thread_rename', ...SHARED_TOOLS] as const
+const BOTH_ROLES = ['project_decision', 'project_thread_message', 'project_thread_list', 'project_thread_read', 'project_thread_rename', ...SHARED_TOOLS] as const
 const COORDINATOR_TOOLS = ['project_thread_start', 'project_thread_resolve', ...BOTH_ROLES] as const
 const THREAD_TOOLS = ['project_report', 'project_checklist', 'project_message_coordinator', ...BOTH_ROLES] as const
 /** Offered only where threads are isolated: to the coordinator of such a project, and to a thread with a branch. */
@@ -191,6 +191,37 @@ export function registerTools(ctx: Context, store: ProjectStore, runtime: Projec
       return { thread_id: thread.id, state: thread.state }
     }),
   })), 'dsh-projects.project_report')
+
+  ctx.effect(() => tools.register(defineTool({
+    name: 'project_decision',
+    host: 'independent',
+    description: 'Put a multiple choice decision in front of the person as a card on the project page: one question, two to four options, one recommended. Use it when you cannot go on without the person choosing, or when the choice changes their goal or cannot be undone. Ask once and end your turn; the pick arrives later as a message. In a thread this also reports the thread as blocked, so do not call project_report after it.',
+    parameters: {
+      question: { type: 'string', required: true, description: 'The question, in about twelve words, in the person\'s language.' },
+      options: {
+        type: 'array',
+        required: true,
+        description: 'Two to four options.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            label: { type: 'string', required: true, description: 'Option name, a few words.' },
+            consequence: { type: 'string', required: true, description: 'What happens if the person picks it, in one sentence.' },
+          },
+        },
+      },
+      recommended: { type: 'number', required: true, description: 'Index of the option you recommend, from 0.' },
+      reason: { type: 'string', description: 'Why you recommend it, in one sentence.' },
+    },
+    output: json,
+    presentCall: args => ({ card: 'generic', kind: 'other', title: 'Ask the person to decide', content: text(args.question) }),
+    execute: (args, exec) => guarded(async () => {
+      const role = roleOf(exec.agent, 'project_decision')
+      const decision = await runtime.askDecision(role.project.id, args, exec.agent!)
+      return { decision_id: decision.id, asked: true, next: 'End your turn now. The person\'s pick arrives as a message.' }
+    }),
+  })), 'dsh-projects.project_decision')
 
   ctx.effect(() => tools.register(defineTool({
     name: 'project_checklist',

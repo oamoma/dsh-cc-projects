@@ -30,6 +30,40 @@ export interface ThreadReport {
   readonly files?: readonly string[]
 }
 
+/** A message someone sent into a thread, kept so the thread's own page can show the exchange. */
+export interface ThreadNote {
+  readonly at: number
+  readonly from: 'user' | 'coordinator' | 'thread'
+  /** For a message from another thread: its handle. */
+  readonly fromThread?: string
+  readonly text: string
+}
+
+export interface DecisionOption {
+  readonly label: string
+  /** What happens if the person picks it, in one sentence. */
+  readonly consequence: string
+}
+
+/** A choice put in front of the person: one question, two to four options, one recommended. */
+export interface Decision {
+  /** Unique inside its project: d1, d2, ... */
+  readonly id: string
+  /** The thread that asked; absent when the coordinator asked. */
+  readonly threadId?: string
+  readonly question: string
+  readonly options: readonly DecisionOption[]
+  /** Index of the option the asker recommends. */
+  readonly recommended: number
+  readonly reason?: string
+  readonly at: number
+  /** Index of the option the person picked. */
+  readonly answer?: number
+  readonly answeredAt?: number
+  /** The asker moved on without an answer, so the card no longer takes one. */
+  readonly closed?: boolean
+}
+
 export interface ThreadRecord {
   /** Short handle the models and the UI use, unique inside its project: t1, t2, ... */
   readonly id: string
@@ -44,6 +78,8 @@ export interface ThreadRecord {
   readonly summary: string
   readonly checklist: readonly ChecklistItem[]
   readonly reports: readonly ThreadReport[]
+  /** Messages sent into the thread after its brief, oldest first. */
+  readonly notes?: readonly ThreadNote[]
   /** Resolved threads are hidden from the default list; any later report reopens them. */
   readonly resolved: boolean
   /** Shared-folder paths the latest report delivered. */
@@ -74,6 +110,9 @@ export interface ProjectRecord {
   readonly isolation?: boolean
   readonly threads: readonly ThreadRecord[]
   readonly nextThread: number
+  /** Choices asked of the person, oldest first. */
+  readonly decisions?: readonly Decision[]
+  readonly nextDecision?: number
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -99,6 +138,9 @@ export class ProjectError extends Error {
 
 const MEMORY_INDEX = 'MEMORY.md'
 const MAX_REPORTS = 20
+const MAX_NOTES = 50
+const MAX_DECISIONS = 50
+const NOTE_TEXT_LIMIT = 8 * 1024
 /** A memory document stays small enough to read whole; files are only bounded by the upload route. */
 export const MAX_MEMORY_BYTES = 64 * 1024
 export const MAX_SHARED_FILE_BYTES = 50 * 1024 * 1024
@@ -166,6 +208,9 @@ export interface ChatEntry {
   readonly threadTitle?: string
   readonly state?: ThreadState
   readonly files?: readonly string[]
+  /** `started` marks where a thread began; `decision` is a choice asked of the person, named by `decisionId`. */
+  readonly kind?: 'started' | 'decision'
+  readonly decisionId?: string
 }
 
 /** Longest text kept for one line of the conversation. */
@@ -432,6 +477,72 @@ export class ProjectStore {
       ...thread, state: report.state, summary, files, resolved: false, remindAt: undefined,
       reports: [...thread.reports, { at: Date.now(), state: report.state, summary, ...(files.length > 0 ? { files } : {}) }].slice(-MAX_REPORTS),
     }))
+  }
+
+  /** Keep a message that was sent into a thread. */
+  addNote(projectId: string, threadId: string, note: Omit<ThreadNote, 'at'>): ThreadRecord {
+    const text = note.text.trim()
+    return this.patchThread(projectId, threadId, thread => ({
+      ...thread,
+      notes: [...(thread.notes ?? []), { ...note, text: text.length > NOTE_TEXT_LIMIT ? `${text.slice(0, NOTE_TEXT_LIMIT)}…` : text, at: Date.now() }].slice(-MAX_NOTES),
+    }))
+  }
+
+  /**
+   * Record a choice for the person to make.
+   * @param input - the question, two to four options and the index of the recommended one.
+   * @returns the stored decision.
+   */
+  addDecision(projectId: string, input: { threadId?: string; question: string; options: readonly DecisionOption[]; recommended: number; reason?: string }): Decision {
+    const project = this.get(projectId)
+    const question = input.question.trim()
+    if (question === '') throw new ProjectError('invalid', 'a decision needs a question')
+    const options = input.options.map(option => ({ label: String(option.label ?? '').trim(), consequence: String(option.consequence ?? '').trim() }))
+    if (options.length < 2 || options.length > 4) throw new ProjectError('invalid', 'a decision needs two to four options')
+    if (options.some(option => option.label === '')) throw new ProjectError('invalid', 'every option needs a label')
+    if (!Number.isInteger(input.recommended) || input.recommended < 0 || input.recommended >= options.length) {
+      throw new ProjectError('invalid', `"recommended" must be the index of an option, from 0 to ${options.length - 1}`)
+    }
+    if (input.threadId !== undefined) this.thread(projectId, input.threadId)
+    const number = project.nextDecision ?? 1
+    const reason = input.reason?.trim()
+    const decision: Decision = {
+      id: `d${number}`, question, options, recommended: input.recommended, at: Date.now(),
+      ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
+      ...(reason === undefined || reason === '' ? {} : { reason }),
+    }
+    // A new question from the same asker replaces its earlier unanswered one.
+    const earlier = (project.decisions ?? []).map(known => known.threadId === decision.threadId && known.answer === undefined && known.closed !== true ? { ...known, closed: true } : known)
+    this.save({ ...this.get(projectId), decisions: [...earlier, decision].slice(-MAX_DECISIONS), nextDecision: number + 1 })
+    return decision
+  }
+
+  decision(projectId: string, decisionId: string): Decision {
+    const decision = (this.get(projectId).decisions ?? []).find(candidate => candidate.id === decisionId)
+    if (decision === undefined) throw new ProjectError('not_found', `decision "${decisionId}" does not exist in project "${projectId}"`)
+    return decision
+  }
+
+  /** Record the option the person picked. A decision is answered once. */
+  answerDecision(projectId: string, decisionId: string, answer: number): Decision {
+    const project = this.get(projectId)
+    const current = this.decision(projectId, decisionId)
+    if (current.answer !== undefined) throw new ProjectError('conflict', `decision ${decisionId} was already answered`)
+    if (current.closed === true) throw new ProjectError('conflict', `decision ${decisionId} is no longer open`)
+    if (!Number.isInteger(answer) || answer < 0 || answer >= current.options.length) {
+      throw new ProjectError('invalid', `"choice" must be the index of an option, from 0 to ${current.options.length - 1}`)
+    }
+    const next = { ...current, answer, answeredAt: Date.now() }
+    this.save({ ...project, decisions: (project.decisions ?? []).map(decision => decision.id === decisionId ? next : decision) })
+    return next
+  }
+
+  /** Close the unanswered decisions of one asker, which moved on without them. */
+  closeDecisions(projectId: string, threadId: string | undefined): void {
+    const project = this.get(projectId)
+    const open = (project.decisions ?? []).some(decision => decision.threadId === threadId && decision.answer === undefined && decision.closed !== true)
+    if (!open) return
+    this.save({ ...project, decisions: (project.decisions ?? []).map(decision => decision.threadId === threadId && decision.answer === undefined ? { ...decision, closed: true } : decision) })
   }
 
   /**

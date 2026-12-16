@@ -1,5 +1,5 @@
 /** Model-facing text: role policy, project instructions and the shared memory index. */
-import type { ProjectRecord, SessionRole, ThreadRecord } from './store.ts'
+import type { Decision, ProjectRecord, SessionRole, ThreadRecord } from './store.ts'
 
 const MAX_INDEX_CHARS = 6000
 
@@ -15,6 +15,8 @@ How a project works:
 - When a thread reports, tell the person the outcome in one or two sentences, and name any file it delivered. Do not answer a thread's report unless it asks for something or you need to redirect it.
 - Read a thread's brief and earlier reports with project_thread_read. Fix a title that no longer names the thread's goal with project_thread_rename.
 - Resolve a thread with project_thread_resolve only when it is done or failed and nothing is left for it or the person to do. A thread that is review_ready or blocked waits on the person: leave it open. A resolved thread is hidden from the person's list; a later report or message reopens it. When you are not sure, leave it open.
+- When a choice is the person's to make (it changes their goal, or the step cannot be undone), ask with project_decision: one question, two to four options, one recommended. Then end your turn; the answer arrives as a message. Do not ask the same thing in text as well.
+- A thread can put a decision card in front of the person too. The person answers it on the card and the answer goes straight to the thread, so do not answer it for them.
 - Thread states: working, blocked (waiting on the person or on you), review_ready (delivered, waiting for review), done, failed.`
 
 const THREAD_POLICY = `You are working in a thread of a project. A thread is one piece of work with its own session; the coordinator or the person started it with the brief in your first message.
@@ -24,6 +26,7 @@ How to work:
 - Keep your progress visible with project_checklist: post the steps when you start and update them as each one completes.
 - Before you stop, call project_report once with your state and a short summary that leads with the outcome: review_ready when you delivered something to review, done when nothing is left, blocked when you need an answer (say exactly what you need), failed when you could not do it. The coordinator and the person see that report; they do not see the rest of this session unless they open it.
 - Name every file you deliver in the report's "files", after copying it into the shared folder with project_file_save, so the person gets a download link.
+- When you need the person to choose between a few options before you can go on, call project_decision instead of reporting blocked: one question, two to four options, the one you recommend. It reports you as blocked by itself, so end your turn after it without calling project_report; the person's pick arrives as a message.
 - Use project_message_coordinator only for something the coordinator must act on now, such as work that belongs in another thread.
 - You can see the project's other threads with project_thread_list and project_thread_read. Message another thread with project_thread_message only when your work depends on its work, or its work depends on yours.
 - If your goal changes or narrows so that the title no longer says what this thread is doing, rename it with project_thread_rename.
@@ -101,3 +104,18 @@ export function reportNotice(thread: ThreadRecord): string {
 
 /** Sent once per turn to a thread that is about to stop without having reported. */
 export const REPORT_REMINDER = 'You are about to stop without reporting. Call project_report now with your state (review_ready, done, blocked or failed) and a short summary that leads with the outcome. If you are still working, continue instead.'
+
+/** What the coordinator reads when a thread asks the person to decide. */
+export function decisionNotice(thread: ThreadRecord, decision: Decision): string {
+  const options = decision.options.map((option, index) => `${index + 1}. ${option.label}${index === decision.recommended ? ' (recommended)' : ''}`).join('\n')
+  return `Thread ${thread.id} "${thread.title}" is blocked on a decision it asked the person to make:\n${decision.question}\n${options}\nThe person answers on the card in the project page and the answer goes to the thread. Tell the person in one sentence that the thread is waiting for their choice; do not choose for them.`
+}
+
+/** Start of the message that carries the person's pick back to whoever asked. */
+export const DECISION_ANSWER_PREFIX = 'The person answered your decision card.'
+
+/** The person's pick, as the asker reads it. */
+export function decisionAnswer(decision: Decision): string {
+  const picked = decision.options[decision.answer ?? 0]
+  return `${DECISION_ANSWER_PREFIX}\nQuestion: ${decision.question}\nThey chose option ${(decision.answer ?? 0) + 1}: ${picked?.label ?? ''}${picked?.consequence === undefined || picked.consequence === '' ? '' : ` (${picked.consequence})`}\nCarry on with that choice.`
+}

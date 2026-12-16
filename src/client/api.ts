@@ -4,6 +4,35 @@ export type ThreadState = 'working' | 'blocked' | 'review_ready' | 'done' | 'fai
 export type Waiting = 'approval' | 'question' | 'other' | null
 export type CheckState = 'pending' | 'in_progress' | 'completed'
 
+export interface ThreadReport {
+  readonly at: number
+  readonly state: ThreadState
+  readonly summary: string
+  readonly files?: readonly string[]
+}
+
+/** A message someone sent into a thread after its brief. */
+export interface ThreadNote {
+  readonly at: number
+  readonly from: 'user' | 'coordinator' | 'thread'
+  readonly fromThread?: string
+  readonly text: string
+}
+
+/** A choice asked of the person: by a thread, or by the coordinator when `threadId` is absent. */
+export interface Decision {
+  readonly id: string
+  readonly threadId?: string
+  readonly question: string
+  readonly options: readonly { readonly label: string; readonly consequence: string }[]
+  readonly recommended: number
+  readonly reason?: string
+  readonly at: number
+  readonly answer?: number
+  readonly answeredAt?: number
+  readonly closed?: boolean
+}
+
 export interface ThreadView {
   readonly id: string
   readonly sessionId: string
@@ -13,6 +42,8 @@ export interface ThreadView {
   readonly state: ThreadState
   readonly summary: string
   readonly checklist: readonly { readonly content: string; readonly status: CheckState }[]
+  readonly reports: readonly ThreadReport[]
+  readonly notes?: readonly ThreadNote[]
   readonly resolved: boolean
   /** Shared-folder paths the latest report delivered. */
   readonly files?: readonly string[]
@@ -41,6 +72,7 @@ export interface ProjectView {
   readonly canIsolate: boolean
   /** Number of lines in the project conversation; it grows when someone says something. */
   readonly chat: number
+  readonly decisions: readonly Decision[]
   readonly coordinator: { readonly sessionId: string; readonly running: boolean; readonly waiting: Waiting } | null
   readonly threads: readonly ThreadView[]
 }
@@ -55,6 +87,9 @@ export interface ChatEntry {
   readonly threadTitle?: string
   readonly state?: ThreadState
   readonly files?: readonly string[]
+  /** `started` marks where a thread began; `decision` is a choice asked of the person. */
+  readonly kind?: 'started' | 'decision'
+  readonly decisionId?: string
 }
 
 export interface FileEntry {
@@ -99,6 +134,8 @@ export const api = {
     call<{ thread: ThreadView }>('POST', `${project(id)}/threads`, input),
   updateThread: (id: string, threadId: string, patch: { title?: string; resolved?: boolean; message?: string; remindDays?: number; stop?: true; merge?: true }) =>
     call<{ conflict?: string }>('POST', `${project(id)}/threads/${encodeURIComponent(threadId)}`, patch),
+  decide: (id: string, decisionId: string, choice: number) =>
+    call<{ decision: Decision }>('POST', `${project(id)}/decisions/${encodeURIComponent(decisionId)}`, { choice }),
   memoryList: (id: string) => call<{ documents: FileEntry[] }>('GET', `${project(id)}/memory`),
   memoryRead: (id: string, path: string) => call<{ content: string }>('GET', `${project(id)}/memory/doc${query(path)}`),
   memoryWrite: (id: string, path: string, content: string) => call<unknown>('PUT', `${project(id)}/memory/doc${query(path)}`, { content }),
