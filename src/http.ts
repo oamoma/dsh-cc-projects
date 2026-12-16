@@ -3,7 +3,7 @@
  * on the Host web server behind its authentication, and tests call it directly.
  */
 import { canIsolate, initRepository } from './git.ts'
-import { MAX_SHARED_FILE_BYTES, ProjectError, type ProjectRecord, type ProjectStore, type ThreadRecord } from './store.ts'
+import { MAX_SHARED_FILE_BYTES, ProjectError, type Decision, type ProjectRecord, type ProjectStore, type ThreadRecord } from './store.ts'
 
 export const API_PREFIX = '/dsh-projects/api'
 /** Mutations must carry this header: a cross-site page cannot set it without a preflight the Host never grants. */
@@ -30,6 +30,7 @@ export interface ApiRuntime {
   mergeThread(projectId: string, threadId: string): { readonly thread: ThreadRecord; readonly into: string; readonly commits: number }
   messageThread(projectId: string, threadId: string, text: string, sender: { kind: 'user' }): Promise<string>
   messageCoordinator(projectId: string, text: string, sender: { kind: 'user' }, prefix?: string, title?: string): Promise<{ messageId: string; sessionId: string }>
+  answerDecision(projectId: string, decisionId: string, choice: number): Promise<Decision>
 }
 
 /** The panel polls every two seconds; asking git that often for a fact that rarely changes is wasteful. */
@@ -62,6 +63,7 @@ async function projectView(store: ProjectStore, runtime: ApiRuntime, project: Pr
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
     chat: store.chatList(project.id, 0, 0).total,
+    decisions: project.decisions ?? [],
     coordinator: project.coordinatorSessionId === undefined
       ? null
       : { sessionId: project.coordinatorSessionId, ...await runtime.activity(project.coordinatorSessionId) },
@@ -176,6 +178,11 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
     if (section === 'chat' && method === 'GET') {
       const after = Number(new URL(request.url).searchParams.get('after') ?? '0')
       return json(200, store.chatList(projectId, Number.isSafeInteger(after) && after > 0 ? after : 0))
+    }
+    if (section === 'decisions' && parts[3] !== undefined && method === 'POST') {
+      const choice = (await body(request)).choice
+      if (typeof choice !== 'number') throw new ProjectError('invalid', '"choice" must be the index of an option')
+      return json(200, { decision: await runtime.answerDecision(projectId, parts[3], choice) })
     }
     if (section === 'threads') {
       const threadId = parts[3]
