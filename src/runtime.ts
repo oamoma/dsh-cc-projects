@@ -29,6 +29,8 @@ export class ProjectRuntime {
   private readonly saying = new Map<string, string>()
   /** Whether each isolated thread's Session is currently listed in the sidebar; absent means listed. */
   private readonly shown = new Map<string, boolean>()
+  /** What the person sent the coordinator that it has not started on yet, by project, oldest first. */
+  private readonly waiting = new Map<string, { id: string; text: string; at: number }[]>()
   private reconciling: Promise<void> = Promise.resolve()
   private readonly ctx: Context
   private readonly store: ProjectStore
@@ -202,7 +204,34 @@ export class ProjectRuntime {
       const from = this.store.roleOf(sender.agent.id)
       if (from?.role === 'thread') this.store.chatAppend(projectId, { role: 'thread', text, threadId: from.thread.id, threadTitle: from.thread.title })
     }
-    return { messageId: await this.deliver(agent, `${prefix}${text}`, sender, 'steer'), sessionId }
+    if (sender.kind === 'agent') return { messageId: await this.deliver(agent, `${prefix}${text}`, sender, 'steer'), sessionId }
+    // Each thing the person says gets a turn of its own, in the order they said it: sent while the coordinator is
+    // busy, it waits for the turn in progress instead of being folded into it. So every message gets its own
+    // answer, and a thread started for it shows right under it.
+    const queued = { id: '', text: `${prefix}${text}`.trim(), at: Date.now() }
+    const list = this.waiting.get(projectId) ?? []
+    this.waiting.set(projectId, [...list, queued])
+    this.ctx.emit('dsh-projects/activity')
+    try {
+      queued.id = await this.deliver(agent, `${prefix}${text}`, sender, 'followup')
+    } catch (error: unknown) {
+      this.settle(projectId, queued)
+      throw error
+    }
+    return { messageId: queued.id, sessionId }
+  }
+
+  /** The person's messages the coordinator has not started on yet. */
+  queued(projectId: string): readonly { readonly text: string; readonly at: number }[] {
+    return (this.waiting.get(projectId) ?? []).map(({ text, at }) => ({ text, at }))
+  }
+
+  private settle(projectId: string, entry: { id: string; text: string } | undefined): void {
+    if (entry === undefined) return
+    const rest = (this.waiting.get(projectId) ?? []).filter(candidate => candidate !== entry)
+    if (rest.length === 0) this.waiting.delete(projectId)
+    else this.waiting.set(projectId, rest)
+    this.ctx.emit('dsh-projects/activity')
   }
 
   /**
@@ -344,6 +373,7 @@ export class ProjectRuntime {
   async retireProject(projectId: string): Promise<number> {
     const project = this.store.get(projectId)
     const stopped = this.stopProject(projectId)
+    this.waiting.delete(projectId)
     const registry = this.ctx.workspaceRegistry
     // The project's Sessions are archived, so they leave the sidebar while dsh keeps their history.
     const sessions = [...(project.coordinatorSessionId === undefined ? [] : [project.coordinatorSessionId]), ...project.threads.map(thread => thread.sessionId)]
@@ -475,6 +505,9 @@ export class ProjectRuntime {
       if (event.type === 'user/message') {
         if (event.data.source?.kind !== 'user') return
         const text = textOf(event.data.content)
+        // The coordinator has started on this message, so it leaves the waiting line and joins the conversation.
+        const line = this.waiting.get(role.project.id) ?? []
+        this.settle(role.project.id, line.find(entry => entry.id !== '' && entry.id === (event.data as { id?: string }).id) ?? line.find(entry => entry.text === text.trim()))
         // The answer to a decision card already shows on the card.
         if (!text.trimStart().startsWith('<system-reminder>') && !text.startsWith(DECISION_ANSWER_PREFIX)) this.store.chatAppend(role.project.id, { role: 'user', text })
       } else if (event.type === 'assistant/message') {
