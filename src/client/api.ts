@@ -73,8 +73,6 @@ export interface ProjectView {
   /** Number of lines in the project conversation; it grows when someone says something. */
   readonly chat: number
   readonly decisions: readonly Decision[]
-  /** What the person sent the coordinator that it has not started on yet, oldest first. */
-  readonly queued: readonly { readonly text: string; readonly at: number }[]
   readonly coordinator: { readonly sessionId: string; readonly running: boolean; readonly waiting: Waiting } | null
   readonly threads: readonly ThreadView[]
 }
@@ -90,7 +88,7 @@ export interface ChatEntry {
   readonly state?: ThreadState
   readonly files?: readonly string[]
   /** `started` marks where a thread began; `decision` is a choice asked of the person. */
-  readonly kind?: 'started' | 'decision'
+  readonly kind?: 'started' | 'decision' | 'routed'
   readonly decisionId?: string
 }
 

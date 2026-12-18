@@ -31,8 +31,6 @@ export interface ApiRuntime {
   messageThread(projectId: string, threadId: string, text: string, sender: { kind: 'user' }): Promise<string>
   messageCoordinator(projectId: string, text: string, sender: { kind: 'user' }, prefix?: string, title?: string): Promise<{ messageId: string; sessionId: string }>
   answerDecision(projectId: string, decisionId: string, choice: number): Promise<Decision>
-  /** The person's messages the coordinator has not started on yet, oldest first. */
-  queued(projectId: string): readonly { readonly text: string; readonly at: number }[]
 }
 
 /** The panel polls every two seconds; asking git that often for a fact that rarely changes is wasteful. */
@@ -66,7 +64,6 @@ async function projectView(store: ProjectStore, runtime: ApiRuntime, project: Pr
     updatedAt: project.updatedAt,
     chat: store.chatList(project.id, 0, 0).total,
     decisions: project.decisions ?? [],
-    queued: runtime.queued(project.id),
     coordinator: project.coordinatorSessionId === undefined
       ? null
       : { sessionId: project.coordinatorSessionId, ...await runtime.activity(project.coordinatorSessionId) },
@@ -127,7 +124,6 @@ export async function handle(request: Request, store: ProjectStore, runtime: Api
       const projects = await Promise.all(store.list().map(project => projectView(store, runtime, project)))
       const mark = (entry: SessionActivity, state = ''): string => `${entry.running ? 'r' : ''}${entry.waiting ?? ''}${state}`
       const live = projects.flatMap(project => [
-        `q${project.queued.length}`,
         ...(project.coordinator === null ? [] : [mark(project.coordinator)]),
         ...project.threads.map(thread => mark(thread, `${thread.state}${thread.snoozed ? 'z' : ''}`)),
       ]).join(',')

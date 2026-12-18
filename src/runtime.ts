@@ -185,6 +185,8 @@ export class ProjectRuntime {
     const agent = await this.agentOf(thread.sessionId)
     const id = await this.deliver(agent, `${prefix}${text}`, sender, 'steer')
     if (record) this.store.addNote(projectId, threadId, { ...note, text })
+    // What the coordinator passes on to a thread shows in the conversation, under the message it came from.
+    if (record && note.from === 'coordinator') this.store.chatAppend(projectId, { role: 'coordinator', kind: 'routed', text, threadId: thread.id, threadTitle: thread.title })
     if (thread.state !== 'working') this.store.setState(projectId, threadId, 'working')
     if (thread.remindAt !== undefined) this.store.setReminder(projectId, threadId, undefined)
     return id
@@ -205,33 +207,29 @@ export class ProjectRuntime {
       if (from?.role === 'thread') this.store.chatAppend(projectId, { role: 'thread', text, threadId: from.thread.id, threadTitle: from.thread.title })
     }
     if (sender.kind === 'agent') return { messageId: await this.deliver(agent, `${prefix}${text}`, sender, 'steer'), sessionId }
-    // Each thing the person says gets a turn of its own, in the order they said it: sent while the coordinator is
-    // busy, it waits for the turn in progress instead of being folded into it. So every message gets its own
-    // answer, and a thread started for it shows right under it.
-    const queued = { id: '', text: `${prefix}${text}`.trim(), at: Date.now() }
-    const list = this.waiting.get(projectId) ?? []
-    this.waiting.set(projectId, [...list, queued])
-    this.ctx.emit('dsh-projects/activity')
+    // What the person says reaches the coordinator at once: sent while it is busy, the message joins the turn in
+    // progress at its next step instead of waiting behind it, so it can still change what that turn does and be
+    // passed on to the thread it is about. It is written into the conversation here, when it is accepted, so it
+    // shows in the order it was sent; the Session's own record of it is then skipped.
+    const sent = { id: '', text: `${prefix}${text}`.trim(), at: Date.now() }
+    this.waiting.set(projectId, [...(this.waiting.get(projectId) ?? []).filter(entry => Date.now() - entry.at < 600_000), sent])
     try {
-      queued.id = await this.deliver(agent, `${prefix}${text}`, sender, 'followup')
+      sent.id = await this.deliver(agent, `${prefix}${text}`, sender, 'steer')
     } catch (error: unknown) {
-      this.settle(projectId, queued)
+      this.settle(projectId, sent)
       throw error
     }
-    return { messageId: queued.id, sessionId }
+    this.store.chatAppend(projectId, { role: 'user', text: sent.text })
+    return { messageId: sent.id, sessionId }
   }
 
-  /** The person's messages the coordinator has not started on yet. */
-  queued(projectId: string): readonly { readonly text: string; readonly at: number }[] {
-    return (this.waiting.get(projectId) ?? []).map(({ text, at }) => ({ text, at }))
-  }
-
-  private settle(projectId: string, entry: { id: string; text: string } | undefined): void {
-    if (entry === undefined) return
+  /** Whether the Session's record of a person's message is one this panel sent and already wrote down. */
+  private settle(projectId: string, entry: { id: string; text: string } | undefined): boolean {
+    if (entry === undefined) return false
     const rest = (this.waiting.get(projectId) ?? []).filter(candidate => candidate !== entry)
     if (rest.length === 0) this.waiting.delete(projectId)
     else this.waiting.set(projectId, rest)
-    this.ctx.emit('dsh-projects/activity')
+    return true
   }
 
   /**
@@ -505,11 +503,11 @@ export class ProjectRuntime {
       if (event.type === 'user/message') {
         if (event.data.source?.kind !== 'user') return
         const text = textOf(event.data.content)
-        // The coordinator has started on this message, so it leaves the waiting line and joins the conversation.
+        // A message sent from the project page is already in the conversation; one typed into the Session is not.
         const line = this.waiting.get(role.project.id) ?? []
-        this.settle(role.project.id, line.find(entry => entry.id !== '' && entry.id === (event.data as { id?: string }).id) ?? line.find(entry => entry.text === text.trim()))
+        const known = this.settle(role.project.id, line.find(entry => entry.id !== '' && entry.id === (event.data as { id?: string }).id) ?? line.find(entry => entry.text === text.trim()))
         // The answer to a decision card already shows on the card.
-        if (!text.trimStart().startsWith('<system-reminder>') && !text.startsWith(DECISION_ANSWER_PREFIX)) this.store.chatAppend(role.project.id, { role: 'user', text })
+        if (!known && !text.trimStart().startsWith('<system-reminder>') && !text.startsWith(DECISION_ANSWER_PREFIX)) this.store.chatAppend(role.project.id, { role: 'user', text })
       } else if (event.type === 'assistant/message') {
         const text = textOf(event.data.message.content)
         if (text.trim() !== '') this.saying.set(session.id, text)

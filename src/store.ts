@@ -208,8 +208,8 @@ export interface ChatEntry {
   readonly threadTitle?: string
   readonly state?: ThreadState
   readonly files?: readonly string[]
-  /** `started` marks where a thread began; `decision` is a choice asked of the person, named by `decisionId`. */
-  readonly kind?: 'started' | 'decision'
+  /** `started` marks where a thread began; `decision` is a choice asked of the person, named by `decisionId`; `routed` is what the coordinator passed on to a thread. */
+  readonly kind?: 'started' | 'decision' | 'routed'
   readonly decisionId?: string
 }
 
