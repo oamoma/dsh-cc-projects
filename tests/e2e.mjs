@@ -397,6 +397,31 @@ async function threads() {
   await page.locator('.dshp-threadcard[data-thread=t4] .dshp-threadcard-main').click()
   check('clicking a card opens that thread beside the conversation', await until(async () => await panel.locator('.dshp-thread-title', { hasText: '核对完成' }).count() === 1) && await page.locator('.dshp-chat').isVisible())
   await shot('threads-final')
+  // 8. Messages sent one right after another: each shows at once, gets a turn of its own and its own answer,
+  //    and a thread started for one of them sits under that message, not after the whole burst.
+  const mark = (await api('GET', `/projects/${id}/chat`)).body.total
+  const burst = ['开一个线程，标题“连发一”：让它只汇报 done，摘要写“一”，不做别的。', '不要开线程，只回复两个字：收到。', '不要开线程，只回复两个字：明白。']
+  const box = page.locator('.dshp-chat-composer textarea')
+  for (const message of burst) {
+    await box.fill(message)
+    await box.press('Enter')
+    check('the box empties the moment a message is sent', await box.inputValue() === '')
+  }
+  const settledLines = async () => (await Promise.all(burst.map(message => page.locator('.dshp-chat-user .dshp-bubble', { hasText: message }).count()))).reduce((sum, count) => sum + count, 0)
+  const shown = async () => await settledLines() + await page.locator('.dshp-chat-queued').count()
+  check('all three show at once, the ones not started on marked as waiting', await until(async () => await shown() === 3, 1500) && await page.locator('.dshp-chat-queued').count() >= 1, `shown=${await shown()} queued=${await page.locator('.dshp-chat-queued').count()}`)
+  await shot('chat-queued')
+  const handled = await until(async () => {
+    const lines = (await api('GET', `/projects/${id}/chat?after=${mark}`)).body.entries
+    const now = await project(name)
+    return lines.filter(line => line.role === 'user').length === 3 && now.queued.length === 0 && !now.coordinator.running && now.threads.every(entry => !entry.running) ? lines : undefined
+  }, 300_000) || []
+  const order = handled.filter(line => line.role === 'user' || line.kind === 'started' || (line.role === 'coordinator' && line.kind === undefined)).map(line => line.role === 'user' ? `user${burst.indexOf(line.text) + 1}` : line.kind ?? 'reply')
+  const at = label => order.indexOf(label)
+  check('messages keep the order they were sent in', at('user1') === 0 && at('user1') < at('user2') && at('user2') < at('user3'), order.join(' '))
+  check('the thread started for the first message sits right under it', at('started') === 1, order.join(' '))
+  check('each message got an answer before the next one was taken up', order.slice(at('user1'), at('user2')).includes('reply') && order.slice(at('user2'), at('user3')).includes('reply') && order.slice(at('user3')).includes('reply'), order.join(' '))
+  check('nothing is left marked as waiting', await until(async () => await page.locator('.dshp-chat-queued').count() === 0) && await settledLines() === 3)
   const state = await project(name)
   console.log(`  project ${id}: coordinator=${state.coordinator?.sessionId} threads=${state.threads.map(entry => `${entry.id}:${entry.state}${entry.resolved ? ':resolved' : ''}`).join(' ')}`)
   if (!keep) await api('DELETE', `/projects/${id}`)

@@ -236,7 +236,8 @@ export function Composer({ placeholder, label, onSend, className, autoFocus }: {
   placeholder: string; label: string; onSend: (text: string) => Promise<boolean>; className?: string; autoFocus?: boolean
 }) {
   const [text, setText] = useState('')
-  const [sending, setSending] = useState(false)
+  // Sends go out one after another in the order they were written, without holding the box.
+  const line = useRef<Promise<unknown>>(Promise.resolve())
   const box = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
     const element = box.current
@@ -245,9 +246,14 @@ export function Composer({ placeholder, label, onSend, className, autoFocus }: {
     element.style.height = `${Math.min(element.scrollHeight, 200)}px`
   }, [text])
   const send = (): void => {
-    if (text.trim() === '' || sending) return
-    setSending(true)
-    void onSend(text).then((ok) => { if (ok) setText('') }).finally(() => { setSending(false) })
+    const sent = text
+    if (sent.trim() === '') return
+    // The box empties at once, so the next message can be written while this one is on its way.
+    setText('')
+    line.current = line.current.then(() => onSend(sent)).then((ok) => {
+      // A message that could not be sent comes back into the box, unless something new was written meanwhile.
+      if (!ok) setText(now => now === '' ? sent : now)
+    })
   }
   return (
     <div className={`dshp-composer${className === undefined ? '' : ` ${className}`}`}>
@@ -261,7 +267,7 @@ export function Composer({ placeholder, label, onSend, className, autoFocus }: {
           send()
         }}
       />
-      <button type="button" className="dshp-send" aria-label={label} title={label} disabled={text.trim() === '' || sending} onClick={send}>
+      <button type="button" className="dshp-send" aria-label={label} title={label} disabled={text.trim() === ''} onClick={send}>
         <Icon name="send" />
       </button>
     </div>

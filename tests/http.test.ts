@@ -30,6 +30,7 @@ function setup() {
     retireProject: async projectId => store.get(projectId).threads.filter(thread => running.delete(thread.sessionId)).length,
     mergeThread: (projectId, threadId) => ({ thread: store.setCommits(projectId, threadId, { mergedHead: store.thread(projectId, threadId).head }), into: 'main', commits: 1 }),
     messageThread: async (_projectId, threadId, text) => { sent.push(`${threadId}:${text}`); return 'm1' },
+    queued: () => [],
     answerDecision: async (projectId, decisionId, choice) => {
       const decision = store.answerDecision(projectId, decisionId, choice)
       sent.push(`${decision.threadId ?? 'coordinator'}:picked ${decision.options[choice]?.label}`)

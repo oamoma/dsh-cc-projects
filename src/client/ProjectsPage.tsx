@@ -139,6 +139,8 @@ function Chat({ project, t, api, run, side, openSession, openThread }: {
   project: ProjectView; t: T; api: Api; run: Run; side: Side; openSession: (id: string) => void; openThread: (id: string) => void
 }) {
   const [entries, setEntries] = useState<readonly ChatEntry[]>([])
+  // Messages on their way to the Host: shown the moment they are sent, until the Host shows them itself.
+  const [outbox, setOutbox] = useState<readonly { key: number; text: string; at: number }[]>([])
   const loaded = useRef(0)
   const lines = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -152,7 +154,18 @@ function Chat({ project, t, api, run, side, openSession, openThread }: {
   }, [api, project.id, project.chat])
   const coordinator = project.coordinator
   // Follow the conversation: new lines come in at the bottom.
-  useEffect(() => { if (lines.current !== null) lines.current.scrollTop = lines.current.scrollHeight }, [entries.length, coordinator?.running, coordinator?.waiting])
+  const arrived = (sent: { text: string; at: number }): boolean => project.queued.some(queued => queued.text === sent.text)
+    || entries.some(entry => entry.role === 'user' && entry.text === sent.text && entry.at > sent.at - 60_000)
+  const sending = outbox.filter(sent => !arrived(sent))
+  const pending = [...project.queued.map(queued => queued.text), ...sending.map(sent => sent.text)]
+  useEffect(() => { if (lines.current !== null) lines.current.scrollTop = lines.current.scrollHeight }, [entries.length, pending.length, coordinator?.running, coordinator?.waiting])
+  const send = async (text: string): Promise<boolean> => {
+    const sent = { key: Date.now() + Math.random(), text: text.trim(), at: Date.now() }
+    setOutbox(known => [...known.filter(entry => Date.now() - entry.at < 60_000), sent])
+    const ok = await run(async () => { await api.coordinator(project.id, chatTitle(project, t), text) })
+    if (!ok) setOutbox(known => known.filter(entry => entry.key !== sent.key))
+    return ok
+  }
   const seen = new Set<string>()
   // Per thread, the line that offers its files: the latest report that delivered any, else its card.
   const deliveries = new Map<string, number>()
@@ -164,7 +177,7 @@ function Chat({ project, t, api, run, side, openSession, openThread }: {
     <section className="dshp-chat" aria-label={t('tab.chat')}>
       <div className="dshp-chat-scroll" ref={lines}>
         <div className="dshp-chat-lines">
-          {entries.length === 0 && coordinator?.running !== true ? (
+          {entries.length === 0 && pending.length === 0 && coordinator?.running !== true ? (
             <div className="dshp-welcome">
               <h3>{project.name}</h3>
               <p>{t('chat.empty')}</p>
@@ -175,6 +188,12 @@ function Chat({ project, t, api, run, side, openSession, openThread }: {
             if (entry.threadId !== undefined) seen.add(entry.threadId)
             return <ChatLine key={entry.seq} project={project} entry={entry} first={first} delivery={entry.threadId !== undefined && deliveries.get(entry.threadId) === entry.seq} t={t} api={api} run={run} side={side} openThread={openThread} />
           })}
+          {pending.map((text, index) => (
+            <div key={`pending-${index}`} className="dshp-line dshp-line-user dshp-chat-queued">
+              <div className="dshp-bubble">{text}</div>
+              <span className="dshp-meta">{t(coordinator?.running === true ? 'chat.queued' : 'chat.sending')}</span>
+            </div>
+          ))}
           {coordinator !== null && coordinator.waiting !== null ? (
             <div className="dshp-chat-status dshp-row">
               <span className="dshp-badge dshp-badge-blocked">{t(`waiting.${coordinator.waiting}`)}</span>
@@ -189,7 +208,7 @@ function Chat({ project, t, api, run, side, openSession, openThread }: {
       <div className="dshp-chat-foot">
         <Composer
           className="dshp-chat-composer" placeholder={t('chat.placeholder')} label={t('chat.send')}
-          onSend={text => run(async () => { await api.coordinator(project.id, chatTitle(project, t), text) })}
+          onSend={send}
         />
       </div>
     </section>
