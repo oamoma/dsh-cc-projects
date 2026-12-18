@@ -102,6 +102,19 @@ function ChatLine({ project, entry, first, delivery, t, api, run, side, openThre
       </div>
     )
   }
+  // What the coordinator passed on to a thread that is already at work: a line that points at that thread.
+  if (entry.kind === 'routed') {
+    return (
+      <div className="dshp-line dshp-chat-update dshp-chat-routed" data-thread={entry.threadId}>
+        <button type="button" className="dshp-update" disabled={thread === undefined} onClick={() => { if (thread !== undefined) openThread(thread.id) }}>
+          <span className="dshp-update-mark dshp-badge-working" aria-hidden="true" />
+          <span className="dshp-update-title">{title}</span>
+          <span className="dshp-meta">{t('chat.thread.routed')} · {clock(entry.at)}</span>
+        </button>
+        <p className="dshp-update-text dshp-clamp">{entry.text}</p>
+      </div>
+    )
+  }
   if (entry.role === 'coordinator') {
     return (
       <div className="dshp-line dshp-chat-coordinator">
@@ -154,10 +167,9 @@ function Chat({ project, t, api, run, side, openSession, openThread }: {
   }, [api, project.id, project.chat])
   const coordinator = project.coordinator
   // Follow the conversation: new lines come in at the bottom.
-  const arrived = (sent: { text: string; at: number }): boolean => project.queued.some(queued => queued.text === sent.text)
-    || entries.some(entry => entry.role === 'user' && entry.text === sent.text && entry.at > sent.at - 60_000)
+  const arrived = (sent: { text: string; at: number }): boolean => entries.some(entry => entry.role === 'user' && entry.text === sent.text && entry.at > sent.at - 60_000)
   const sending = outbox.filter(sent => !arrived(sent))
-  const pending = [...project.queued.map(queued => queued.text), ...sending.map(sent => sent.text)]
+  const pending = sending.map(sent => sent.text)
   useEffect(() => { if (lines.current !== null) lines.current.scrollTop = lines.current.scrollHeight }, [entries.length, pending.length, coordinator?.running, coordinator?.waiting])
   const send = async (text: string): Promise<boolean> => {
     const sent = { key: Date.now() + Math.random(), text: text.trim(), at: Date.now() }
@@ -189,9 +201,9 @@ function Chat({ project, t, api, run, side, openSession, openThread }: {
             return <ChatLine key={entry.seq} project={project} entry={entry} first={first} delivery={entry.threadId !== undefined && deliveries.get(entry.threadId) === entry.seq} t={t} api={api} run={run} side={side} openThread={openThread} />
           })}
           {pending.map((text, index) => (
-            <div key={`pending-${index}`} className="dshp-line dshp-line-user dshp-chat-queued">
+            <div key={`pending-${index}`} className="dshp-line dshp-line-user dshp-chat-sending">
               <div className="dshp-bubble">{text}</div>
-              <span className="dshp-meta">{t(coordinator?.running === true ? 'chat.queued' : 'chat.sending')}</span>
+              <span className="dshp-meta">{t('chat.sending')}</span>
             </div>
           ))}
           {coordinator !== null && coordinator.waiting !== null ? (
