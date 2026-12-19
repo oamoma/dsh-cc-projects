@@ -397,10 +397,11 @@ async function threads() {
   await page.locator('.dshp-threadcard[data-thread=t4] .dshp-threadcard-main').click()
   check('clicking a card opens that thread beside the conversation', await until(async () => await panel.locator('.dshp-thread-title', { hasText: '核对完成' }).count() === 1) && await page.locator('.dshp-chat').isVisible())
   await shot('threads-final')
-  // 8. Messages sent one right after another: each shows at once, gets a turn of its own and its own answer,
-  //    and a thread started for one of them sits under that message, not after the whole burst.
+  // 8. Messages sent one right after another: each shows at once and reaches the coordinator at once, also in
+  //    the middle of its turn, so a follow-up changes the work it belongs to instead of waiting behind it.
   const mark = (await api('GET', `/projects/${id}/chat`)).body.total
-  const burst = ['开一个线程，标题“连发一”：让它只汇报 done，摘要写“一”，不做别的。', '不要开线程，只回复两个字：收到。', '不要开线程，只回复两个字：明白。']
+  const count8 = (await project(name)).threads.length
+  const burst = ['开一个线程，标题“连发一”：让它只汇报 done，摘要写一句话，不做别的。', '补充刚才那件事：摘要里必须带上“蓝色”两个字。', '再补充：摘要里还要带上“七号”两个字。不要为补充另开线程。']
   const box = page.locator('.dshp-chat-composer textarea')
   for (const message of burst) {
     await box.fill(message)
@@ -408,20 +409,42 @@ async function threads() {
     check('the box empties the moment a message is sent', await box.inputValue() === '')
   }
   const settledLines = async () => (await Promise.all(burst.map(message => page.locator('.dshp-chat-user .dshp-bubble', { hasText: message }).count()))).reduce((sum, count) => sum + count, 0)
-  const shown = async () => await settledLines() + await page.locator('.dshp-chat-queued').count()
-  check('all three show at once, the ones not started on marked as waiting', await until(async () => await shown() === 3, 1500) && await page.locator('.dshp-chat-queued').count() >= 1, `shown=${await shown()} queued=${await page.locator('.dshp-chat-queued').count()}`)
-  await shot('chat-queued')
-  const handled = await until(async () => {
-    const lines = (await api('GET', `/projects/${id}/chat?after=${mark}`)).body.entries
+  const shown8 = async () => await settledLines() + await page.locator('.dshp-chat-sending').count()
+  check('all three show at once', await until(async () => await shown8() === 3, 1500), `shown8=${await shown8()}`)
+  const taken8 = await until(async () => (await api('GET', `/projects/${id}/chat?after=${mark}`)).body.entries.filter(line => line.role === 'user').length === 3, 5000)
+  check('all three reach the coordinator without waiting for its turn to end', taken8 === true && (await project(name)).coordinator.running)
+  await shot('chat-burst')
+  const quiet8 = async () => {
     const now = await project(name)
-    return lines.filter(line => line.role === 'user').length === 3 && now.queued.length === 0 && !now.coordinator.running && now.threads.every(entry => !entry.running) ? lines : undefined
-  }, 300_000) || []
-  const order = handled.filter(line => line.role === 'user' || line.kind === 'started' || (line.role === 'coordinator' && line.kind === undefined)).map(line => line.role === 'user' ? `user${burst.indexOf(line.text) + 1}` : line.kind ?? 'reply')
-  const at = label => order.indexOf(label)
-  check('messages keep the order they were sent in', at('user1') === 0 && at('user1') < at('user2') && at('user2') < at('user3'), order.join(' '))
-  check('the thread started for the first message sits right under it', at('started') === 1, order.join(' '))
-  check('each message got an answer before the next one was taken up', order.slice(at('user1'), at('user2')).includes('reply') && order.slice(at('user2'), at('user3')).includes('reply') && order.slice(at('user3')).includes('reply'), order.join(' '))
-  check('nothing is left marked as waiting', await until(async () => await page.locator('.dshp-chat-queued').count() === 0) && await settledLines() === 3)
+    return !now.coordinator.running && now.threads.every(entry => !entry.running) ? now : undefined
+  }
+  const after8 = await until(async () => { const now = await quiet8(); return now !== undefined && now.threads.length > count8 && now.threads.at(-1).state === 'done' ? now : undefined }, 300_000)
+  const lines8 = (await api('GET', `/projects/${id}/chat?after=${mark}`)).body.entries
+  const said8 = lines8.filter(line => line.role === 'user').map(line => burst.indexOf(line.text))
+  check('messages keep the order they were sent in', said8.join() === '0,1,2', said8.join())
+  check('the follow-ups did not start threads of their own', after8 !== undefined && after8.threads.length === count8 + 1, `threads=${after8?.threads.length} count8=${count8}`)
+  const made8 = after8?.threads.at(-1)
+  check('both follow-ups changed the thread\'s result', made8 !== undefined && made8.summary.includes('蓝色') && made8.summary.includes('七号'), made8?.summary)
+  check('nothing is left marked as on its way', await until(async () => await page.locator('.dshp-chat-sending').count() === 0) && await settledLines() === 3)
+  // 9. A follow-up for a thread that is already at work is passed on to it, shows in the conversation as a line
+  //    that points at the thread, and changes what the thread delivers.
+  const mark9 = (await api('GET', `/projects/${id}/chat`)).body.total
+  await box.fill('开一个线程，标题“慢工”：让它先用 shell 执行 sleep 45，等命令结束后汇报 done，摘要只写“甲”。')
+  await box.press('Enter')
+  const slow = await until(async () => { const now = await project(name); const last = now.threads.at(-1); return now.threads.length === count8 + 2 && last.running && !now.coordinator.running ? last : undefined }, 120_000)
+  check('a thread is at work when the follow-up is sent', slow !== undefined)
+  await box.fill('给“慢工”补充：摘要不要写“甲”了，改成只写“乙”。')
+  await box.press('Enter')
+  const routed = await until(async () => (await api('GET', `/projects/${id}/chat?after=${mark9}`)).body.entries.find(line => line.kind === 'routed'), 120_000)
+  check('the coordinator passed the follow-up on to the thread that is doing the work', routed !== undefined && routed.threadId === slow?.id, JSON.stringify(routed))
+  check('the conversation shows what was passed on, pointing at the thread', await until(async () => await page.locator(`.dshp-chat-routed[data-thread="${slow?.id}"]`).count() >= 1))
+  await shot('chat-routed')
+  const done9 = await until(async () => { const now = await quiet8(); const last = now?.threads.find(entry => entry.id === slow?.id); return last !== undefined && last.state === 'done' ? now : undefined }, 300_000)
+  const redirected = done9?.threads.find(entry => entry.id === slow?.id)
+  check('the thread changed course', redirected !== undefined && redirected.summary.includes('乙') && !redirected.summary.includes('甲'), redirected?.summary)
+  check('no second thread was started for the follow-up', done9 !== undefined && done9.threads.length === count8 + 2)
+  await page.locator(`.dshp-chat-routed[data-thread="${slow?.id}"] .dshp-update`).first().click()
+  check('the thread\'s page lists the follow-up it was sent', await until(async () => await panel.getByText('乙').count() >= 1))
   const state = await project(name)
   console.log(`  project ${id}: coordinator=${state.coordinator?.sessionId} threads=${state.threads.map(entry => `${entry.id}:${entry.state}${entry.resolved ? ':resolved' : ''}`).join(' ')}`)
   if (!keep) await api('DELETE', `/projects/${id}`)

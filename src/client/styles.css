@@ -238,7 +238,7 @@
   overflow-wrap: anywhere;
 }
 .dshp-line-brief .dshp-quote { cursor: pointer; }
-.dshp-chat-queued .dshp-bubble { opacity: 0.6; }
+.dshp-chat-sending .dshp-bubble { opacity: 0.6; }
 .dshp-chat-status { padding: 2px 0; font-size: 13px; }
 
 .dshp-md { display: flex; flex-direction: column; gap: 10px; overflow-wrap: anywhere; }
